@@ -1362,15 +1362,8 @@ static int ff_probe(struct platform_device *pdev)
     init_waitqueue_head(&ff_ctx->wait_queue_head);
 
     /* Init the wake lock. */
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0))
-    wakeup_source_init(&ff_ctx->wake_lock, "ff_wake_lock");
-    wakeup_source_init(&ff_ctx->wake_lock_ctl, "ff_wake_lock_ctl");
-    ff_ctx->p_ws = &ff_ctx->wake_lock;
-    ff_ctx->p_ws_ctl = &ff_ctx->wake_lock_ctl;
-#else
     ff_ctx->p_ws = wakeup_source_register(&pdev->dev, "ff_wake_lock");
     ff_ctx->p_ws_ctl = wakeup_source_register(&pdev->dev, "ff_wake_lock_ctl");
-#endif
     if (!ff_ctx->p_ws || !ff_ctx->p_ws_ctl) {
         FF_LOGE("init wakeup_source fails,ret=%d", ret);
         goto err_init_ws;
@@ -1394,15 +1387,8 @@ static int ff_probe(struct platform_device *pdev)
 
 err_init_ws:
 err_register_device:
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0))
-    wakeup_source_trash(&ff_ctx->wake_lock);
-    wakeup_source_trash(&ff_ctx->wake_lock_ctl);
-    ff_ctx->p_ws = NULL;
-    ff_ctx->p_ws_ctl = NULL;
-#else
     wakeup_source_unregister(ff_ctx->p_ws);
     wakeup_source_unregister(ff_ctx->p_ws_ctl);
-#endif
     cancel_work_sync(&ff_ctx->event_work);
 
     kfree(ff_ctx);
@@ -1422,15 +1408,8 @@ static void ff_unprobe(ff_context_t *ff_ctx)
         sysfs_remove_group(&ff_ctx->pdev->dev.kobj, &ff_attrs_group);
 
         /* De-init the wake lock. */
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0))
-        wakeup_source_trash(&ff_ctx->wake_lock);
-        wakeup_source_trash(&ff_ctx->wake_lock_ctl);
-        ff_ctx->p_ws = NULL;
-        ff_ctx->p_ws_ctl = NULL;
-#else
         wakeup_source_unregister(ff_ctx->p_ws);
         wakeup_source_unregister(ff_ctx->p_ws_ctl);
-#endif
         cancel_work_sync(&ff_ctx->event_work);
     }
     FF_LOGI("'%s' leave.", __func__);
