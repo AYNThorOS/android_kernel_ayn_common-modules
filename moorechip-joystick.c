@@ -1754,12 +1754,12 @@ static struct serdev_device_driver moorechip_joystick_driver = {
 	},
 };
 
-int __init moorechip_joystick_init(void)
+static int __init moorechip_joystick_init(void)
 {
 	return serdev_device_driver_register(&moorechip_joystick_driver);
 }
 
-void __exit moorechip_joystick_deinit(void)
+static void __exit moorechip_joystick_deinit(void)
 {
 	serdev_device_driver_unregister(&moorechip_joystick_driver);
 }
