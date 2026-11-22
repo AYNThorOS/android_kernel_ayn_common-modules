@@ -1097,6 +1097,10 @@ static int moorechip_register_panel_notifier(struct moorechip_driver *moorechip)
 		"secondary-panel", PANEL_EVENT_NOTIFICATION_SECONDARY,
 		PANEL_EVENT_NOTIFIER_CLIENT_JOYSTICK_SEC,
 		&moorechip->notifier_cookie_sec, false);
+	if (ret == -EPROBE_DEFER) {
+		moorechip_unregister_panel_notifiers(moorechip);
+		return ret;
+	}
 	if (ret)
 		dev_warn(&moorechip->serdev->dev,
 			 "Secondary panel notifier unavailable, continuing primary-only: %d\n",
