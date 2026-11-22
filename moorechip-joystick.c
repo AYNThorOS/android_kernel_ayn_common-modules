@@ -1466,7 +1466,7 @@ static ssize_t set_left_stick_axis_swap(struct device *dev, struct device_attrib
 
 	return count;
 }
-static DEVICE_ATTR(left_stick_axis_swap, 0644, NULL, set_left_stick_axis_swap);
+static DEVICE_ATTR(left_stick_axis_swap, 0200, NULL, set_left_stick_axis_swap);
 
 static int moorechip_joystick_probe(struct serdev_device *serdev)
 {
