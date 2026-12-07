@@ -47,6 +47,8 @@
 #define SN3112_PWM_UPDATE	0x16
 #define SN3112_RESET		0x17
 
+#define SN3112_NUM_CHANNELS	12
+
 #define SN3112_DRV_NAME "SN3112"
 
 struct sn3112_status;
@@ -362,6 +364,12 @@ static int sn3112_probe(struct i2c_client *client, const struct i2c_device_id *i
 						      &subled_info->channel);
 			if (rc) {
 				dev_err(&client->dev, "Cannot read channel\n");
+				goto led_out;
+			}
+			if (subled_info->channel >= SN3112_NUM_CHANNELS) {
+				dev_err(&client->dev, "Invalid channel %u\n",
+					subled_info->channel);
+				rc = -EINVAL;
 				goto led_out;
 			}
 
