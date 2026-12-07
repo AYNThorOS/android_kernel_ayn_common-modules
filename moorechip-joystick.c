@@ -1773,9 +1773,14 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 		goto err_destroy_class;
 	}
 
+	/*
+	 * On failure the primary notifier may already have been live and
+	 * queued power_work (which may have powered the MCU up), so take the
+	 * full teardown path.
+	 */
 	ret = moorechip_register_panel_notifier(moorechip);
 	if (ret)
-		goto err_destroy_class_device;
+		goto err_stop_power_work;
 
 	spin_lock_irqsave(&moorechip->power_state_lock, flags);
 	if (!moorechip->panel_event_seen[1])
@@ -1792,7 +1797,6 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 
 err_stop_power_work:
 	moorechip_stop_power_work(moorechip);
-err_destroy_class_device:
 	device_destroy(moorechip->class, 0);
 err_destroy_class:
 	class_destroy(moorechip->class);
