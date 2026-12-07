@@ -64,6 +64,8 @@ struct htr3212_status {
 	struct mutex lock;
 	bool panel_on[2];
 	bool shutdown;
+	/* Whether this driver holds an enable on vdd_reg. */
+	bool vdd_enabled;
 };
 
 static int htr3212_write_reg(struct i2c_client *client, u8 addr, u8 value)
@@ -119,12 +121,76 @@ static void htr3212_apply_panel_state_locked(struct htr3212_status *htr3212)
 	if (htr3212->shutdown == shutdown)
 		return;
 
-	if (regulator_is_enabled(htr3212->vdd_reg))
+	if (htr3212->vdd_enabled)
 		htr3212_write_reg(htr3212->client, HTR3212_SHUTDOWN,
 				  shutdown ? HTR3212_SHUTDOWN_OFF :
 					     HTR3212_SHUTDOWN_ON);
 
 	htr3212->shutdown = shutdown;
+}
+
+/* Program the chip from its power-on defaults to the current state. */
+static void htr3212_hw_init_locked(struct htr3212_status *htr3212)
+{
+	struct i2c_client *client = htr3212->client;
+	int i, j;
+
+	htr3212_write_reg(client, HTR3212_GLOBAL_CTRL,
+			  HTR3212_GLOBAL_CTRL_ENABLE);
+	htr3212_write_reg(client, HTR3212_OUT_FREQ, HTR3212_OUT_FREQ_22KHZ);
+
+	for (i = 0; i < htr3212->group_count; i++) {
+		struct led_classdev_mc *mcled_cdev =
+			&htr3212->led_groups[i].mcled_cdev;
+
+		for (j = 0; j < mcled_cdev->num_colors; j++) {
+			struct mc_subled *subled_info =
+				&mcled_cdev->subled_info[j];
+
+			htr3212_write_reg(client,
+					  HTR3212_CTRL(subled_info->channel),
+					  HTR3212_CTRL_LED_ON |
+					  HTR3212_CTRL_CURRENT_MAX);
+			htr3212_write_reg(client,
+					  HTR3212_PWM(subled_info->channel),
+					  subled_info->brightness);
+		}
+	}
+
+	htr3212_write_reg(client, HTR3212_PWM_UPDATE, 0x00);
+	htr3212_write_reg(client, HTR3212_SHUTDOWN,
+			  htr3212->shutdown ? HTR3212_SHUTDOWN_OFF :
+					      HTR3212_SHUTDOWN_ON);
+}
+
+static int htr3212_power_on_locked(struct htr3212_status *htr3212)
+{
+	int rc;
+
+	if (htr3212->vdd_enabled)
+		return 0;
+
+	rc = regulator_enable(htr3212->vdd_reg);
+	if (rc) {
+		dev_err(&htr3212->client->dev,
+			"Failed to enable vdd regulator: %d\n", rc);
+		return rc;
+	}
+	htr3212->vdd_enabled = true;
+
+	msleep(20);
+	htr3212_hw_init_locked(htr3212);
+
+	return 0;
+}
+
+static void htr3212_power_off_locked(struct htr3212_status *htr3212)
+{
+	if (!htr3212->vdd_enabled)
+		return;
+
+	regulator_disable(htr3212->vdd_reg);
+	htr3212->vdd_enabled = false;
 }
 
 static void htr3212_panel_event_notifier_callback(
@@ -295,7 +361,7 @@ static int htr3212_probe(struct i2c_client *client)
 static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *idp)
 #endif
 {
-	int rc = 0, group_count = 0, group_idx = 0, i;
+	int rc = 0, group_count = 0, group_idx = 0;
 	struct htr3212_status *htr3212;
 	struct fwnode_handle *child = NULL, *led_node = NULL;
 	struct led_init_data init_data = {};
@@ -388,38 +454,11 @@ static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *
 		++group_idx;
 	};
 
-	rc = regulator_enable(htr3212->vdd_reg);
-	if (rc) {
-		dev_err(&client->dev, "Failed to enable vdd regulator\n");
+	mutex_lock(&htr3212->lock);
+	rc = htr3212_power_on_locked(htr3212);
+	mutex_unlock(&htr3212->lock);
+	if (rc)
 		goto err_unregister;
-	}
-
-	msleep(20);
-
-	htr3212_write_reg(htr3212->client, HTR3212_GLOBAL_CTRL,
-			  HTR3212_GLOBAL_CTRL_ENABLE);
-	htr3212_write_reg(htr3212->client, HTR3212_OUT_FREQ,
-			  HTR3212_OUT_FREQ_22KHZ);
-
-	for (i = 0; i < htr3212->group_count; i++) {
-		struct htr3212_led_group *group = &htr3212->led_groups[i];
-		struct led_classdev_mc *mcled_cdev = &group->mcled_cdev;
-		int j;
-
-		for (j = 0; j < mcled_cdev->num_colors; j++) {
-			struct mc_subled *subled_info = &mcled_cdev->subled_info[j];
-
-			htr3212_write_reg(htr3212->client,
-					  HTR3212_CTRL(subled_info->channel),
-					  HTR3212_CTRL_LED_ON |  HTR3212_CTRL_CURRENT_MAX);
-		}
-	}
-
-	htr3212_write_reg(htr3212->client, HTR3212_PWM_UPDATE, 0x00);
-	htr3212_write_reg(htr3212->client, HTR3212_SHUTDOWN,
-			  HTR3212_SHUTDOWN_ON);
-
-	htr3212->shutdown = false;
 
 	return 0;
 
@@ -443,11 +482,10 @@ static int htr3212_remove(struct i2c_client *client)
 	htr3212_unregister_panel_notifiers(htr3212);
 
 	mutex_lock(&htr3212->lock);
-	htr3212_write_reg(htr3212->client, HTR3212_SHUTDOWN,
-			  HTR3212_SHUTDOWN_OFF);
-
-	if (!IS_ERR_OR_NULL(htr3212->vdd_reg) && regulator_is_enabled(htr3212->vdd_reg))
-		regulator_disable(htr3212->vdd_reg);
+	if (htr3212->vdd_enabled)
+		htr3212_write_reg(htr3212->client, HTR3212_SHUTDOWN,
+				  HTR3212_SHUTDOWN_OFF);
+	htr3212_power_off_locked(htr3212);
 	mutex_unlock(&htr3212->lock);
 
 #if (KERNEL_VERSION(6, 3, 0) > LINUX_VERSION_CODE)
@@ -460,8 +498,7 @@ static int __maybe_unused htr3212_suspend(struct device *dev)
 	struct htr3212_status *htr3212 = dev_get_drvdata(dev);
 
 	mutex_lock(&htr3212->lock);
-	if (regulator_is_enabled(htr3212->vdd_reg))
-		regulator_disable(htr3212->vdd_reg);
+	htr3212_power_off_locked(htr3212);
 	mutex_unlock(&htr3212->lock);
 
 	return 0;
@@ -470,49 +507,13 @@ static int __maybe_unused htr3212_suspend(struct device *dev)
 static int __maybe_unused htr3212_resume(struct device *dev)
 {
 	struct htr3212_status *htr3212 = dev_get_drvdata(dev);
-	int rc, i;
+	int rc;
 
 	mutex_lock(&htr3212->lock);
-	if (!regulator_is_enabled(htr3212->vdd_reg)) {
-		rc = regulator_enable(htr3212->vdd_reg);
-		if (rc) {
-			dev_err(dev, "Failed to enable vdd regulator\n");
-			mutex_unlock(&htr3212->lock);
-			return rc;
-		}
-	}
-
-	msleep(20);
-
-	htr3212_write_reg(htr3212->client, HTR3212_GLOBAL_CTRL,
-			  HTR3212_GLOBAL_CTRL_ENABLE);
-	htr3212_write_reg(htr3212->client, HTR3212_OUT_FREQ,
-			  HTR3212_OUT_FREQ_22KHZ);
-
-	for (i = 0; i < htr3212->group_count; i++) {
-		struct htr3212_led_group *group = &htr3212->led_groups[i];
-		struct led_classdev_mc *mcled_cdev = &group->mcled_cdev;
-		int j;
-
-		for (j = 0; j < mcled_cdev->num_colors; j++) {
-			struct mc_subled *subled_info = &mcled_cdev->subled_info[j];
-
-			htr3212_write_reg(htr3212->client,
-					  HTR3212_CTRL(subled_info->channel),
-					  HTR3212_CTRL_LED_ON |  HTR3212_CTRL_CURRENT_MAX);
-
-			htr3212_write_reg(htr3212->client,
-					  HTR3212_PWM(subled_info->channel),
-					  subled_info->brightness);
-		}
-	}
-
-	htr3212_write_reg(htr3212->client, HTR3212_PWM_UPDATE, 0x00);
-	htr3212_write_reg(htr3212->client, HTR3212_SHUTDOWN,
-			  htr3212->shutdown ? HTR3212_SHUTDOWN_OFF : HTR3212_SHUTDOWN_ON);
+	rc = htr3212_power_on_locked(htr3212);
 	mutex_unlock(&htr3212->lock);
 
-	return 0;
+	return rc;
 }
 
 static const struct of_device_id htr3212_of_match_table[] = {
