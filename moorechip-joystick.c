@@ -29,6 +29,13 @@
 
 #define MOORECHIP_MAGIC 0x3D5AD3A5
 
+/*
+ * Largest payload of any frame in the protocol: a firmware upgrade chunk
+ * (host to MCU). MCU to host frames are much smaller (status: 14 bytes,
+ * version string: at most sizeof(firmware_version)).
+ */
+#define MOORECHIP_MAX_DATALEN	256
+
 enum moorechip_type {
 	MOORECHIP_TYPE_CMD = 1,
 	MOORECHIP_TYPE_STATUS,
@@ -400,9 +407,19 @@ static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
 		return 0;
 	}
 
+	/*
+	 * On any framing error drop a single byte and rescan, so that a real
+	 * magic starting inside the discarded bytes is not skipped.
+	 */
 	if (hdr->magic != MOORECHIP_MAGIC) {
-		dev_err(dev, "Invalid magic!\n");
-		return sizeof(hdr->magic); // return sizeof(hdr->magic) here, to flush out the buffer
+		dev_warn_ratelimited(dev, "Invalid magic, resyncing\n");
+		return 1;
+	}
+
+	if (hdr->datalen > MOORECHIP_MAX_DATALEN) {
+		dev_warn_ratelimited(dev, "Invalid length %u, resyncing\n",
+				     hdr->datalen);
+		return 1;
 	}
 
 	packetlen = sizeof(struct moorechip_header) + hdr->datalen + 1;
@@ -416,8 +433,8 @@ static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
 		checksum ^= buf[i];
 
 	if (buf[packetlen - 1] != checksum) {
-		dev_err(dev, "Invalid checksum!\n");
-		return packetlen; // return packetlen here, to flush out the buffer
+		dev_warn_ratelimited(dev, "Invalid checksum, resyncing\n");
+		return 1;
 	}
 
 	switch (hdr->type) {
