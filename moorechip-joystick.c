@@ -1550,6 +1550,43 @@ static ssize_t set_left_stick_axis_swap(struct device *dev, struct device_attrib
 }
 static DEVICE_ATTR(left_stick_axis_swap, 0200, NULL, set_left_stick_axis_swap);
 
+static struct attribute *moorechip_attrs[] = {
+	&dev_attr_calibration.attr,
+	&dev_attr_raw.attr,
+	&dev_attr_layout.attr,
+	&dev_attr_triggers.attr,
+	&dev_attr_digital_trigger_threshold.attr,
+	&dev_attr_ignore_mask.attr,
+	&dev_attr_firmware_version.attr,
+	&dev_attr_m0_function.attr,
+	&dev_attr_m1_function.attr,
+	&dev_attr_left_stick_axis_swap.attr,
+	NULL
+};
+
+static umode_t moorechip_attr_is_visible(struct kobject *kobj,
+					 struct attribute *attr, int n)
+{
+	struct moorechip_driver *moorechip = dev_get_drvdata(kobj_to_dev(kobj));
+
+	if (attr == &dev_attr_m0_function.attr && !moorechip->m0_key)
+		return 0;
+	if (attr == &dev_attr_m1_function.attr && !moorechip->m1_key)
+		return 0;
+
+	return attr->mode;
+}
+
+static const struct attribute_group moorechip_attr_group = {
+	.attrs = moorechip_attrs,
+	.is_visible = moorechip_attr_is_visible,
+};
+
+static const struct attribute_group *moorechip_attr_groups[] = {
+	&moorechip_attr_group,
+	NULL
+};
+
 static int moorechip_joystick_probe(struct serdev_device *serdev)
 {
 	struct moorechip_driver *moorechip;
@@ -1723,24 +1760,18 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 		goto err;
 	}
 
-	joystick = device_create(moorechip->class, NULL, 0, NULL, "joystick");
+	/*
+	 * Create the attributes together with the device so they exist when
+	 * the KOBJ_ADD uevent is sent; ueventd applies the sysfs permissions
+	 * from ueventd.rc at that point.
+	 */
+	joystick = device_create_with_groups(moorechip->class, NULL, 0,
+					     moorechip, moorechip_attr_groups,
+					     "joystick");
 	if (IS_ERR(joystick)) {
 		ret = PTR_ERR(joystick);
 		goto err_destroy_class;
 	}
-	dev_set_drvdata(joystick, moorechip);
-	device_create_file(joystick, &dev_attr_calibration);
-	device_create_file(joystick, &dev_attr_raw);
-	device_create_file(joystick, &dev_attr_layout);
-	device_create_file(joystick, &dev_attr_triggers);
-	device_create_file(joystick, &dev_attr_digital_trigger_threshold);
-	device_create_file(joystick, &dev_attr_ignore_mask);
-	device_create_file(joystick, &dev_attr_firmware_version);
-	if (moorechip->m0_key)
-		device_create_file(joystick, &dev_attr_m0_function);
-	if (moorechip->m1_key)
-		device_create_file(joystick, &dev_attr_m1_function);
-	device_create_file(joystick, &dev_attr_left_stick_axis_swap);
 
 	ret = moorechip_register_panel_notifier(moorechip);
 	if (ret)
