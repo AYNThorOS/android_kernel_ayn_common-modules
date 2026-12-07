@@ -3,6 +3,7 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
@@ -61,7 +62,10 @@ struct sn3112_status {
 	int group_count;
 	struct sn3112_led_group *led_groups;
 	void *notifier_cookie;
+	struct mutex lock;
 	bool shutdown;
+	/* Whether this driver holds an enable on vdd_reg. */
+	bool vdd_enabled;
 };
 
 static int sn3112_write_reg(struct i2c_client *client, u8 addr, u8 value)
@@ -93,6 +97,7 @@ static int sn3112_brightness_set(struct led_classdev *cdev,
 	struct i2c_client *client = sn3112->client;
 	int i;
 
+	mutex_lock(&sn3112->lock);
 	led_mc_calc_color_components(mcled_cdev, brightness);
 
 	for (i = 0; i < mcled_cdev->num_colors; i++) {
@@ -104,9 +109,86 @@ static int sn3112_brightness_set(struct led_classdev *cdev,
 	}
 
 	sn3112_write_reg(client, SN3112_PWM_UPDATE, 0x00);
+	mutex_unlock(&sn3112->lock);
 
 	return 0;
 };
+
+/* Program the chip from its power-on defaults to the current state. */
+static void sn3112_hw_init_locked(struct sn3112_status *sn3112)
+{
+	struct i2c_client *client = sn3112->client;
+	u8 ctrl0 = 0, ctrl1 = 0, ctrl2 = 0;
+	int i, j;
+
+	for (i = 0; i < sn3112->group_count; i++) {
+		struct led_classdev_mc *mcled_cdev =
+			&sn3112->led_groups[i].mcled_cdev;
+
+		for (j = 0; j < mcled_cdev->num_colors; j++) {
+			struct mc_subled *subled_info =
+				&mcled_cdev->subled_info[j];
+
+			switch (subled_info->channel) {
+			case 0: ctrl0 |= SN3112_CTRL0_CH0_ENABLE; break;
+			case 1: ctrl0 |= SN3112_CTRL0_CH1_ENABLE; break;
+			case 2: ctrl0 |= SN3112_CTRL0_CH2_ENABLE; break;
+			case 3: ctrl1 |= SN3112_CTRL1_CH3_ENABLE; break;
+			case 4: ctrl1 |= SN3112_CTRL1_CH4_ENABLE; break;
+			case 5: ctrl1 |= SN3112_CTRL1_CH5_ENABLE; break;
+			case 6: ctrl1 |= SN3112_CTRL1_CH6_ENABLE; break;
+			case 7: ctrl1 |= SN3112_CTRL1_CH7_ENABLE; break;
+			case 8: ctrl1 |= SN3112_CTRL1_CH8_ENABLE; break;
+			case 9: ctrl2 |= SN3112_CTRL2_CH9_ENABLE; break;
+			case 10: ctrl2 |= SN3112_CTRL2_CH10_ENABLE; break;
+			case 11: ctrl2 |= SN3112_CTRL2_CH11_ENABLE; break;
+			}
+
+			sn3112_write_reg(client,
+					 SN3112_PWM(subled_info->channel),
+					 subled_info->brightness);
+		}
+	}
+
+	sn3112_write_reg(client, SN3112_CTRL0, ctrl0);
+	sn3112_write_reg(client, SN3112_CTRL1, ctrl1);
+	sn3112_write_reg(client, SN3112_CTRL2, ctrl2);
+
+	sn3112_write_reg(client, SN3112_PWM_UPDATE, 0x00);
+	sn3112_write_reg(client, SN3112_SHUTDOWN,
+			 sn3112->shutdown ? SN3112_SHUTDOWN_OFF :
+					    SN3112_SHUTDOWN_ON);
+}
+
+static int sn3112_power_on_locked(struct sn3112_status *sn3112)
+{
+	int rc;
+
+	if (sn3112->vdd_enabled)
+		return 0;
+
+	rc = regulator_enable(sn3112->vdd_reg);
+	if (rc) {
+		dev_err(&sn3112->client->dev,
+			"Failed to enable vdd regulator: %d\n", rc);
+		return rc;
+	}
+	sn3112->vdd_enabled = true;
+
+	msleep(20);
+	sn3112_hw_init_locked(sn3112);
+
+	return 0;
+}
+
+static void sn3112_power_off_locked(struct sn3112_status *sn3112)
+{
+	if (!sn3112->vdd_enabled)
+		return;
+
+	regulator_disable(sn3112->vdd_reg);
+	sn3112->vdd_enabled = false;
+}
 
 static void sn3112_panel_event_notifier_callback(
 	enum panel_event_notifier_tag tag,
@@ -120,17 +202,18 @@ static void sn3112_panel_event_notifier_callback(
 	}
 
 	dev_dbg(&sn3112->client->dev, "panel event received, type: %d\n", notification->notif_type);
+	mutex_lock(&sn3112->lock);
 	switch (notification->notif_type) {
 	case DRM_PANEL_EVENT_BLANK:
 	case DRM_PANEL_EVENT_BLANK_LP:
-		if (regulator_is_enabled(sn3112->vdd_reg))
+		if (sn3112->vdd_enabled)
 			sn3112_write_reg(sn3112->client, SN3112_SHUTDOWN,
 					  SN3112_SHUTDOWN_OFF);
 
 		sn3112->shutdown = true;
 		break;
 	case DRM_PANEL_EVENT_UNBLANK:
-		if (regulator_is_enabled(sn3112->vdd_reg))
+		if (sn3112->vdd_enabled)
 			sn3112_write_reg(sn3112->client, SN3112_SHUTDOWN,
 					  SN3112_SHUTDOWN_ON);
 
@@ -140,6 +223,7 @@ static void sn3112_panel_event_notifier_callback(
 		dev_dbg(&sn3112->client->dev, "Ignore panel event: %d\n", notification->notif_type);
 		break;
 	}
+	mutex_unlock(&sn3112->lock);
 }
 
 static int sn3112_register_panel_notifier(struct sn3112_status *sn3112)
@@ -203,11 +287,10 @@ static int sn3112_probe(struct i2c_client *client)
 static int sn3112_probe(struct i2c_client *client, const struct i2c_device_id *idp)
 #endif
 {
-	int rc = 0, group_count = 0, group_idx = 0, i;
+	int rc = 0, group_count = 0, group_idx = 0;
 	struct sn3112_status *sn3112;
 	struct fwnode_handle *child = NULL, *led_node = NULL;
 	struct led_init_data init_data = {};
-	u32 sn3112_ctrl0 = 0, sn3112_ctrl1 = 0, sn3112_ctrl2 = 0;
 
 	sn3112 = devm_kzalloc(&client->dev, sizeof(*sn3112), GFP_KERNEL);
 	if (!sn3112)
@@ -216,6 +299,7 @@ static int sn3112_probe(struct i2c_client *client, const struct i2c_device_id *i
 	dev_set_drvdata(&client->dev, sn3112);
 
 	sn3112->client = client;
+	mutex_init(&sn3112->lock);
 
 	sn3112->vdd_reg = devm_regulator_get(&client->dev, "vdd");
 	if (IS_ERR(sn3112->vdd_reg)) {
@@ -293,48 +377,11 @@ static int sn3112_probe(struct i2c_client *client, const struct i2c_device_id *i
 		++group_idx;
 	};
 
-	rc = regulator_enable(sn3112->vdd_reg);
-	if (rc) {
-		dev_err(&client->dev, "Failed to enable vdd regulator\n");
+	mutex_lock(&sn3112->lock);
+	rc = sn3112_power_on_locked(sn3112);
+	mutex_unlock(&sn3112->lock);
+	if (rc)
 		goto err_unregister;
-	}
-
-	msleep(20);
-
-	for (i = 0; i < sn3112->group_count; i++) {
-		struct sn3112_led_group *group = &sn3112->led_groups[i];
-		struct led_classdev_mc *mcled_cdev = &group->mcled_cdev;
-		int j;
-
-		for (j = 0; j < mcled_cdev->num_colors; j++) {
-			struct mc_subled *subled_info = &mcled_cdev->subled_info[j];
-
-			switch (subled_info->channel) {
-				case 0: sn3112_ctrl0 |= SN3112_CTRL0_CH0_ENABLE; break;
-				case 1: sn3112_ctrl0 |= SN3112_CTRL0_CH1_ENABLE; break;
-				case 2: sn3112_ctrl0 |= SN3112_CTRL0_CH2_ENABLE; break;
-				case 3: sn3112_ctrl1 |= SN3112_CTRL1_CH3_ENABLE; break;
-				case 4: sn3112_ctrl1 |= SN3112_CTRL1_CH4_ENABLE; break;
-				case 5: sn3112_ctrl1 |= SN3112_CTRL1_CH5_ENABLE; break;
-				case 6: sn3112_ctrl1 |= SN3112_CTRL1_CH6_ENABLE; break;
-				case 7: sn3112_ctrl1 |= SN3112_CTRL1_CH7_ENABLE; break;
-				case 8: sn3112_ctrl1 |= SN3112_CTRL1_CH8_ENABLE; break;
-				case 9: sn3112_ctrl2 |= SN3112_CTRL2_CH9_ENABLE; break;
-				case 10: sn3112_ctrl2 |= SN3112_CTRL2_CH10_ENABLE; break;
-				case 11: sn3112_ctrl2 |= SN3112_CTRL2_CH11_ENABLE; break;
-			}
-		}
-	}
-
-	sn3112_write_reg(sn3112->client, SN3112_CTRL0, sn3112_ctrl0);
-	sn3112_write_reg(sn3112->client, SN3112_CTRL1, sn3112_ctrl1);
-	sn3112_write_reg(sn3112->client, SN3112_CTRL2, sn3112_ctrl2);
-
-	sn3112_write_reg(sn3112->client, SN3112_PWM_UPDATE, 0x00);
-	sn3112_write_reg(sn3112->client, SN3112_SHUTDOWN,
-			  SN3112_SHUTDOWN_ON);
-
-	sn3112->shutdown = false;
 
 	return 0;
 
@@ -358,14 +405,17 @@ static int sn3112_remove(struct i2c_client *client)
 {
 	struct sn3112_status *sn3112 = dev_get_drvdata(&client->dev);
 
-	sn3112_write_reg(sn3112->client, SN3112_SHUTDOWN,
-			  SN3112_SHUTDOWN_OFF);
-
-	if (!IS_ERR_OR_NULL(sn3112->vdd_reg) && regulator_is_enabled(sn3112->vdd_reg))
-		regulator_disable(sn3112->vdd_reg);
-
-	if (sn3112->notifier_cookie)
+	if (sn3112->notifier_cookie) {
 		panel_event_notifier_unregister(sn3112->notifier_cookie);
+		sn3112->notifier_cookie = NULL;
+	}
+
+	mutex_lock(&sn3112->lock);
+	if (sn3112->vdd_enabled)
+		sn3112_write_reg(sn3112->client, SN3112_SHUTDOWN,
+				 SN3112_SHUTDOWN_OFF);
+	sn3112_power_off_locked(sn3112);
+	mutex_unlock(&sn3112->lock);
 
 #if (KERNEL_VERSION(6, 3, 0) > LINUX_VERSION_CODE)
 	return 0;
@@ -376,8 +426,9 @@ static int __maybe_unused sn3112_suspend(struct device *dev)
 {
 	struct sn3112_status *sn3112 = dev_get_drvdata(dev);
 
-	if (regulator_is_enabled(sn3112->vdd_reg))
-		regulator_disable(sn3112->vdd_reg);
+	mutex_lock(&sn3112->lock);
+	sn3112_power_off_locked(sn3112);
+	mutex_unlock(&sn3112->lock);
 
 	return 0;
 }
@@ -385,57 +436,13 @@ static int __maybe_unused sn3112_suspend(struct device *dev)
 static int __maybe_unused sn3112_resume(struct device *dev)
 {
 	struct sn3112_status *sn3112 = dev_get_drvdata(dev);
-	int rc, i;
-	u32 sn3112_ctrl0 = 0, sn3112_ctrl1 = 0, sn3112_ctrl2 = 0;
+	int rc;
 
-	if (!regulator_is_enabled(sn3112->vdd_reg)) {
-		rc = regulator_enable(sn3112->vdd_reg);
-		if (rc) {
-			dev_err(dev, "Failed to enable vdd regulator\n");
-			return rc;
-		}
-	}
+	mutex_lock(&sn3112->lock);
+	rc = sn3112_power_on_locked(sn3112);
+	mutex_unlock(&sn3112->lock);
 
-	msleep(20);
-
-	for (i = 0; i < sn3112->group_count; i++) {
-		struct sn3112_led_group *group = &sn3112->led_groups[i];
-		struct led_classdev_mc *mcled_cdev = &group->mcled_cdev;
-		int j;
-
-		for (j = 0; j < mcled_cdev->num_colors; j++) {
-			struct mc_subled *subled_info = &mcled_cdev->subled_info[j];
-
-			switch (subled_info->channel) {
-				case 0: sn3112_ctrl0 |= SN3112_CTRL0_CH0_ENABLE; break;
-				case 1: sn3112_ctrl0 |= SN3112_CTRL0_CH1_ENABLE; break;
-				case 2: sn3112_ctrl0 |= SN3112_CTRL0_CH2_ENABLE; break;
-				case 3: sn3112_ctrl1 |= SN3112_CTRL1_CH3_ENABLE; break;
-				case 4: sn3112_ctrl1 |= SN3112_CTRL1_CH4_ENABLE; break;
-				case 5: sn3112_ctrl1 |= SN3112_CTRL1_CH5_ENABLE; break;
-				case 6: sn3112_ctrl1 |= SN3112_CTRL1_CH6_ENABLE; break;
-				case 7: sn3112_ctrl1 |= SN3112_CTRL1_CH7_ENABLE; break;
-				case 8: sn3112_ctrl1 |= SN3112_CTRL1_CH8_ENABLE; break;
-				case 9: sn3112_ctrl2 |= SN3112_CTRL2_CH9_ENABLE; break;
-				case 10: sn3112_ctrl2 |= SN3112_CTRL2_CH10_ENABLE; break;
-				case 11: sn3112_ctrl2 |= SN3112_CTRL2_CH11_ENABLE; break;
-			}
-
-			sn3112_write_reg(sn3112->client,
-					  SN3112_PWM(subled_info->channel),
-					  subled_info->brightness);
-		}
-	}
-
-	sn3112_write_reg(sn3112->client, SN3112_CTRL0, sn3112_ctrl0);
-	sn3112_write_reg(sn3112->client, SN3112_CTRL1, sn3112_ctrl1);
-	sn3112_write_reg(sn3112->client, SN3112_CTRL2, sn3112_ctrl2);
-
-	sn3112_write_reg(sn3112->client, SN3112_PWM_UPDATE, 0x00);
-	sn3112_write_reg(sn3112->client, SN3112_SHUTDOWN,
-			  sn3112->shutdown ? SN3112_SHUTDOWN_OFF : SN3112_SHUTDOWN_ON);
-
-	return 0;
+	return rc;
 }
 
 static const struct of_device_id sn3112_of_match_table[] = {
