@@ -1189,8 +1189,17 @@ static int moorechip_register_panel_notifier(struct moorechip_driver *moorechip)
 
 #define MOORECHIP_CALIB_NUM_FIELDS 20
 
+/*
+ * Calibration values are in units of the raw samples from the MCU (s16 for
+ * the sticks, u16 for the triggers). Bounding them to that range also keeps
+ * the s32 arithmetic in moorechip_map_stick_val() and
+ * moorechip_map_trigger_val() from overflowing.
+ */
 static bool moorechip_abs_calib_valid(const struct moorechip_abs_calib *cal)
 {
+	if (cal->min < S16_MIN || cal->max > S16_MAX)
+		return false;
+
 	if (cal->deadzone < 0)
 		return false;
 
@@ -1209,7 +1218,7 @@ static bool moorechip_stick_calib_valid(const struct moorechip_stick_calib *cal)
 
 static bool moorechip_trigger_calib_valid(const struct moorechip_trigger_calib *cal)
 {
-	return cal->max > cal->min;
+	return cal->min >= 0 && cal->max <= U16_MAX && cal->max > cal->min;
 }
 
 static ssize_t set_calibration(struct device *dev,
