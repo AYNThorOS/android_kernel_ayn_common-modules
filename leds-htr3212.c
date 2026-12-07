@@ -300,12 +300,9 @@ static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *
 	struct fwnode_handle *child = NULL, *led_node = NULL;
 	struct led_init_data init_data = {};
 
-	htr3212 = kzalloc(sizeof(struct htr3212_status), GFP_KERNEL);
-	if (htr3212 == NULL) {
-		rc = -ENOMEM;
-		printk(KERN_ERR "failed to allocate htr3212\n");
-		goto exit;
-	}
+	htr3212 = devm_kzalloc(&client->dev, sizeof(*htr3212), GFP_KERNEL);
+	if (!htr3212)
+		return -ENOMEM;
 
 	dev_set_drvdata(&client->dev, htr3212);
 
@@ -318,7 +315,7 @@ static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *
 	if (IS_ERR(htr3212->vdd_reg)) {
 		rc = PTR_ERR(htr3212->vdd_reg);
 		dev_err(&client->dev, "Failed to get vdd regulator\n");
-		goto exit;
+		return rc;
 	}
 
 	if (htr3212_register_panel_notifier(htr3212) == -EPROBE_DEFER)
@@ -331,6 +328,10 @@ static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *
 	htr3212->led_groups =
 		devm_kcalloc(&client->dev, group_count,
 			     sizeof(struct htr3212_led_group), GFP_KERNEL);
+	if (!htr3212->led_groups) {
+		rc = -ENOMEM;
+		goto err_unregister;
+	}
 	htr3212->group_count = group_count;
 
 	device_for_each_child_node (&client->dev, child) {
@@ -348,6 +349,10 @@ static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *
 		mcled_cdev->subled_info =
 			devm_kcalloc(&client->dev, led_count,
 				     sizeof(struct mc_subled), GFP_KERNEL);
+		if (!mcled_cdev->subled_info) {
+			rc = -ENOMEM;
+			goto child_out;
+		}
 
 		fwnode_for_each_child_node (child, led_node) {
 			struct mc_subled *subled_info =
@@ -386,7 +391,7 @@ static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *
 	rc = regulator_enable(htr3212->vdd_reg);
 	if (rc) {
 		dev_err(&client->dev, "Failed to enable vdd regulator\n");
-		goto exit;
+		goto err_unregister;
 	}
 
 	msleep(20);
@@ -422,7 +427,8 @@ led_out:
 	fwnode_handle_put(led_node);
 child_out:
 	fwnode_handle_put(child);
-exit:
+err_unregister:
+	htr3212_unregister_panel_notifiers(htr3212);
 	return rc;
 }
 
@@ -443,8 +449,6 @@ static int htr3212_remove(struct i2c_client *client)
 	if (!IS_ERR_OR_NULL(htr3212->vdd_reg) && regulator_is_enabled(htr3212->vdd_reg))
 		regulator_disable(htr3212->vdd_reg);
 	mutex_unlock(&htr3212->lock);
-
-	kfree(htr3212);
 
 #if (KERNEL_VERSION(6, 3, 0) > LINUX_VERSION_CODE)
 	return 0;
