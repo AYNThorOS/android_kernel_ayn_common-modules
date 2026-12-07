@@ -35,6 +35,9 @@
  * version string: at most sizeof(firmware_version)).
  */
 #define MOORECHIP_MAX_DATALEN	256
+#define MOORECHIP_MAX_FRAME_LEN	(sizeof(struct moorechip_header) + \
+				 MOORECHIP_MAX_DATALEN + 1)
+#define MOORECHIP_RX_BUF_LEN	512
 
 enum moorechip_type {
 	MOORECHIP_TYPE_CMD = 1,
@@ -191,6 +194,9 @@ struct moorechip_driver {
 	bool fw_recheck;
 	bool left_stick_axis_swap;
 	struct work_struct power_work;
+	/* Only accessed from receive_buf, or while the port is closed. */
+	u8 rx_buf[MOORECHIP_RX_BUF_LEN];
+	size_t rx_len;
 };
 
 static int moorechip_send_cmd(struct moorechip_driver *moorechip, u8 type, const void *data, u16 datalen)
@@ -390,17 +396,17 @@ static s32 moorechip_map_trigger_val(struct moorechip_trigger_calib *cal, s32 va
 	return (max - val) * MOORECHIP_MAX_TRIGGER_MAG / (max - min);
 }
 
-static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
-				     const unsigned char *buf, size_t len)
+/*
+ * Parse one frame at the start of @buf. Returns the number of bytes consumed,
+ * or 0 if @buf does not yet hold a complete frame.
+ */
+static int moorechip_process_frame(struct moorechip_driver *moorechip,
+				   const u8 *buf, size_t len)
 {
-	struct moorechip_driver *moorechip = serdev_device_get_drvdata(serdev);
 	struct device *dev = &moorechip->serdev->dev;
-	struct moorechip_header *hdr = (struct moorechip_header *) buf;
+	const struct moorechip_header *hdr = (const struct moorechip_header *)buf;
 	u8 checksum = 0;
 	int packetlen, i;
-
-	if (!READ_ONCE(moorechip->active))
-		return len;
 
 	if (len < sizeof(struct moorechip_header) + 1) {
 		dev_dbg(dev, "Too small packet!\n");
@@ -708,6 +714,50 @@ static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
 	return packetlen;
 }
 
+/*
+ * The tty layer hands us whatever contiguous data one flip buffer chunk
+ * holds, so frames may be split across calls. If we returned 0 for a partial
+ * frame at the end of a chunk that already has a successor, flush_to_ldisc()
+ * would stop on it forever. Instead always consume the input into our own
+ * buffer and reassemble frames there.
+ */
+static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
+					  const unsigned char *buf, size_t len)
+{
+	struct moorechip_driver *moorechip = serdev_device_get_drvdata(serdev);
+	size_t copied, off = 0;
+	int consumed;
+
+	BUILD_BUG_ON(MOORECHIP_RX_BUF_LEN < MOORECHIP_MAX_FRAME_LEN);
+
+	if (!READ_ONCE(moorechip->active)) {
+		moorechip->rx_len = 0;
+		return len;
+	}
+
+	/*
+	 * Cannot be 0: after the loop below less than MOORECHIP_MAX_FRAME_LEN
+	 * bytes are left over.
+	 */
+	copied = min(len, sizeof(moorechip->rx_buf) - moorechip->rx_len);
+	memcpy(moorechip->rx_buf + moorechip->rx_len, buf, copied);
+	moorechip->rx_len += copied;
+
+	while (off < moorechip->rx_len) {
+		consumed = moorechip_process_frame(moorechip,
+						   moorechip->rx_buf + off,
+						   moorechip->rx_len - off);
+		if (consumed <= 0)
+			break;
+		off += consumed;
+	}
+
+	moorechip->rx_len -= off;
+	memmove(moorechip->rx_buf, moorechip->rx_buf + off, moorechip->rx_len);
+
+	return copied;
+}
+
 static irqreturn_t moorechip_gpio_isr(int irq, void *dev_id)
 {
 	struct moorechip_driver *moorechip = dev_id;
@@ -897,6 +947,7 @@ static int moorechip_joystick_power_on_locked(
 		goto err_disable_vdd;
 	}
 
+	moorechip->rx_len = 0;
 	ret = serdev_device_open(moorechip->serdev);
 	if (ret) {
 		dev_err(dev, "Failed to open serdev device: %d\n", ret);
