@@ -424,6 +424,12 @@ static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
 		case MOORECHIP_TYPE_CMD:
 		{
 			const u8 *data = &buf[sizeof(struct moorechip_header)];
+
+			if (hdr->datalen < 1) {
+				dev_err(dev, "Empty command response!\n");
+				break;
+			}
+
 			switch (data[0]) {
 				case MOORECHIP_CMD_NOP:
 				{
