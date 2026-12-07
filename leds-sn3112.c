@@ -209,26 +209,23 @@ static int sn3112_probe(struct i2c_client *client, const struct i2c_device_id *i
 	struct led_init_data init_data = {};
 	u32 sn3112_ctrl0 = 0, sn3112_ctrl1 = 0, sn3112_ctrl2 = 0;
 
-	sn3112 = kzalloc(sizeof(struct sn3112_status), GFP_KERNEL);
-	if (sn3112 == NULL) {
-		rc = -ENOMEM;
-		printk(KERN_ERR "failed to allocate sn3112\n");
-		goto exit;
-	}
+	sn3112 = devm_kzalloc(&client->dev, sizeof(*sn3112), GFP_KERNEL);
+	if (!sn3112)
+		return -ENOMEM;
 
 	dev_set_drvdata(&client->dev, sn3112);
 
 	sn3112->client = client;
 
-	if (sn3112_register_panel_notifier(sn3112) == -EPROBE_DEFER)
-		return -EPROBE_DEFER;
-
 	sn3112->vdd_reg = devm_regulator_get(&client->dev, "vdd");
 	if (IS_ERR(sn3112->vdd_reg)) {
 		rc = PTR_ERR(sn3112->vdd_reg);
 		dev_err(&client->dev, "Failed to get vdd regulator\n");
-		goto exit;
+		return rc;
 	}
+
+	if (sn3112_register_panel_notifier(sn3112) == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 
 	device_for_each_child_node (&client->dev, child)
 		++group_count;
@@ -236,6 +233,10 @@ static int sn3112_probe(struct i2c_client *client, const struct i2c_device_id *i
 	sn3112->led_groups =
 		devm_kcalloc(&client->dev, group_count,
 			     sizeof(struct sn3112_led_group), GFP_KERNEL);
+	if (!sn3112->led_groups) {
+		rc = -ENOMEM;
+		goto err_unregister;
+	}
 	sn3112->group_count = group_count;
 
 	device_for_each_child_node (&client->dev, child) {
@@ -253,6 +254,10 @@ static int sn3112_probe(struct i2c_client *client, const struct i2c_device_id *i
 		mcled_cdev->subled_info =
 			devm_kcalloc(&client->dev, led_count,
 				     sizeof(struct mc_subled), GFP_KERNEL);
+		if (!mcled_cdev->subled_info) {
+			rc = -ENOMEM;
+			goto child_out;
+		}
 
 		fwnode_for_each_child_node (child, led_node) {
 			struct mc_subled *subled_info =
@@ -291,7 +296,7 @@ static int sn3112_probe(struct i2c_client *client, const struct i2c_device_id *i
 	rc = regulator_enable(sn3112->vdd_reg);
 	if (rc) {
 		dev_err(&client->dev, "Failed to enable vdd regulator\n");
-		goto exit;
+		goto err_unregister;
 	}
 
 	msleep(20);
@@ -337,7 +342,11 @@ led_out:
 	fwnode_handle_put(led_node);
 child_out:
 	fwnode_handle_put(child);
-exit:
+err_unregister:
+	if (sn3112->notifier_cookie) {
+		panel_event_notifier_unregister(sn3112->notifier_cookie);
+		sn3112->notifier_cookie = NULL;
+	}
 	return rc;
 }
 
@@ -357,8 +366,6 @@ static int sn3112_remove(struct i2c_client *client)
 
 	if (sn3112->notifier_cookie)
 		panel_event_notifier_unregister(sn3112->notifier_cookie);
-
-	kfree(sn3112);
 
 #if (KERNEL_VERSION(6, 3, 0) > LINUX_VERSION_CODE)
 	return 0;
