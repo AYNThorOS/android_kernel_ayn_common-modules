@@ -229,10 +229,15 @@ static int moorechip_send_cmd(struct moorechip_driver *moorechip, u8 type, const
 	buf[packetlen - 1] = checksum;
 
 	rc = serdev_device_write_buf(moorechip->serdev, buf, packetlen);
-	if (rc < 0)
+	if (rc < 0) {
 		dev_err(dev, "Failed to send serial data; rc=%d\n", rc);
-	else
+	} else if (rc != packetlen) {
+		dev_err(dev, "Short serial write: %d of %d bytes\n", rc,
+			packetlen);
+		rc = -EIO;
+	} else {
 		rc = 0;
+	}
 
 	kfree(buf);
 
