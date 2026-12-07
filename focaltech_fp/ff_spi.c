@@ -21,6 +21,7 @@
 #include <linux/ioctl.h>
 #include <linux/uaccess.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include "ff_log.h"
 #include "ff_core.h"
 #include "ff_spi.h"
@@ -170,7 +171,10 @@ static int ff_ioctl_spi_sync_2(struct ff_spi_context *spi_ctx, unsigned long arg
         return -EFAULT;
     }
 
-    size = spi_data.tx_len + spi_data.rx_len;
+    if (check_add_overflow(spi_data.tx_len, spi_data.rx_len, &size)) {
+        FF_LOGE("tx_len(%u) + rx_len(%u) overflows", spi_data.tx_len, spi_data.rx_len);
+        return -EINVAL;
+    }
     if ((!spi_data.tx && !spi_data.rx) || !size) {
         FF_LOGE("tx_rx/size(%d) from userspace are invalid", size);
         return -EINVAL;
