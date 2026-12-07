@@ -449,10 +449,9 @@ static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
 						msleep(100);
 
 						rc = regulator_enable(moorechip->vdd_reg);
-						if (rc)
-						{
+						if (rc) {
 							dev_err(dev, "Failed to enable joystick vdd regulator\n");
-							return rc;
+							break;
 						}
 						msleep(100);
 					}
