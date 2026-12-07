@@ -1655,6 +1655,15 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 		return -EINVAL;
 	}
 
+	/*
+	 * Register the input device before requesting the M0/M1 IRQs: devres
+	 * releases in reverse order, so the IRQs are freed (and their handler
+	 * synchronised) before the input device goes away on unbind.
+	 */
+	ret = moorechip_joystick_register_input(moorechip);
+	if (ret)
+		goto err;
+
 	moorechip->m0_key = devm_gpiod_get(dev, "m0_key", GPIOD_IN);
 	if (PTR_ERR(moorechip->m0_key) == -ENOENT) {
 		moorechip->m0_key = NULL;
@@ -1702,10 +1711,6 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 			goto err;
 		}
 	}
-
-	ret = moorechip_joystick_register_input(moorechip);
-	if (ret)
-		goto err;
 
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
 	moorechip->class = class_create("moorechip-joystick");
