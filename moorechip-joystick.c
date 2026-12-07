@@ -1716,8 +1716,9 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 		}
 		moorechip->m0_irq = ret;
 
-		ret = devm_request_any_context_irq(dev, moorechip->m0_irq,
-			moorechip_gpio_isr, IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
+		ret = devm_request_threaded_irq(dev, moorechip->m0_irq, NULL,
+			moorechip_gpio_isr,
+			IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 			"m0_key", moorechip);
 		if (ret < 0) {
 			dev_err(dev, "Unable to claim m0 key irq: %d\n", ret);
@@ -1740,8 +1741,9 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 		}
 		moorechip->m1_irq = ret;
 
-		ret = devm_request_any_context_irq(dev, moorechip->m1_irq,
-			moorechip_gpio_isr, IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
+		ret = devm_request_threaded_irq(dev, moorechip->m1_irq, NULL,
+			moorechip_gpio_isr,
+			IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 			"m1_key", moorechip);
 		if (ret < 0) {
 			dev_err(dev, "Unable to claim m1 key irq: %d\n", ret);
