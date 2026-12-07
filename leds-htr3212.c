@@ -81,10 +81,14 @@ static int htr3212_write_reg(struct i2c_client *client, u8 addr, u8 value)
 	msgs.len = sizeof(buf);
 
 	ret = i2c_transfer(client->adapter, &msgs, 1);
-	if (ret < 0)
-		dev_err(&client->dev, "i2c_transfer(write) fail %d", ret);
+	if (ret != 1) {
+		if (ret >= 0)
+			ret = -EIO;
+		dev_err(&client->dev, "i2c_transfer(write) fail %d\n", ret);
+		return ret;
+	}
 
-	return ret;
+	return 0;
 }
 
 static int htr3212_brightness_set(struct led_classdev *cdev,
@@ -95,23 +99,30 @@ static int htr3212_brightness_set(struct led_classdev *cdev,
 		container_of(mcled_cdev, struct htr3212_led_group, mcled_cdev);
 	struct htr3212_status *htr3212 = group->htr3212;
 	struct i2c_client *client = htr3212->client;
-	int i;
+	int i, ret = 0;
 
 	mutex_lock(&htr3212->lock);
 	led_mc_calc_color_components(mcled_cdev, brightness);
 
+	/* Powered down: the new values are applied by the next power on. */
+	if (!htr3212->vdd_enabled)
+		goto out;
+
 	for (i = 0; i < mcled_cdev->num_colors; i++) {
 		struct mc_subled *subled_info = &mcled_cdev->subled_info[i];
 
-		htr3212_write_reg(client,
-				  HTR3212_PWM(subled_info->channel),
-				  subled_info->brightness);
+		ret = htr3212_write_reg(client,
+					HTR3212_PWM(subled_info->channel),
+					subled_info->brightness);
+		if (ret)
+			goto out;
 	}
 
-	htr3212_write_reg(client, HTR3212_PWM_UPDATE, 0x00);
+	ret = htr3212_write_reg(client, HTR3212_PWM_UPDATE, 0x00);
+out:
 	mutex_unlock(&htr3212->lock);
 
-	return 0;
+	return ret;
 };
 
 static void htr3212_apply_panel_state_locked(struct htr3212_status *htr3212)
