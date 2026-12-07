@@ -45,6 +45,8 @@
 #define 	HTR3212_OUT_FREQ_22KHZ 		1
 #define HTR3212_RESET	 	0x4F
 
+#define HTR3212_NUM_CHANNELS	12
+
 #define HTR3212_DRV_NAME "HTR3212"
 
 struct htr3212_status;
@@ -439,6 +441,12 @@ static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *
 						      &subled_info->channel);
 			if (rc) {
 				dev_err(&client->dev, "Cannot read channel\n");
+				goto led_out;
+			}
+			if (subled_info->channel >= HTR3212_NUM_CHANNELS) {
+				dev_err(&client->dev, "Invalid channel %u\n",
+					subled_info->channel);
+				rc = -EINVAL;
 				goto led_out;
 			}
 
