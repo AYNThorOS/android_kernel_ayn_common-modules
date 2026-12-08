@@ -18,6 +18,7 @@
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <drm/drm_panel.h>
+#include <asm/unaligned.h>
 
 #define USB_VENDOR_ID_MICROSOFT 0x045e
 #define USB_DEVICE_ID_MICROSOFT_XBOX_360_PAD 0x028e
@@ -39,6 +40,29 @@
 				 MOORECHIP_MAX_DATALEN + 1)
 #define MOORECHIP_RX_BUF_LEN	512
 
+/*
+ * SET_PARAMETER values, sent at every power on.
+ *
+ * The MCU only reports a new stick or trigger value once it has moved more
+ * than debounce raw counts from the last one it reported (the sticks span
+ * about +-1100 counts). 0 freezes every axis, so it is not allowed.
+ *
+ * After each status frame the MCU waits frame_rate ms before reading the
+ * sensors for the next one; reading them and sending the frame takes about
+ * 4.5 ms more, so 0 gives about 220 frames per second (measured on the Thor:
+ * 7 ms gave 91, 4 ms 125). The SoC load was the same at every rate. -1 sends
+ * a frame every 10 ms, below -1 sends none.
+ */
+static unsigned int debounce = 4;
+module_param(debounce, uint, 0644);
+MODULE_PARM_DESC(debounce,
+		 "Raw counts an axis must move before the MCU reports it (1-1000, applied at the next power on)");
+
+static int frame_rate;
+module_param(frame_rate, int, 0644);
+MODULE_PARM_DESC(frame_rate,
+		 "MCU delay in ms after each status frame (-1 for every 10 ms, applied at the next power on)");
+
 enum moorechip_type {
 	MOORECHIP_TYPE_CMD = 1,
 	MOORECHIP_TYPE_STATUS,
@@ -56,7 +80,11 @@ enum moorechip_cmd {
 	MOORECHIP_CMD_TEST_DATA,
 	MOORECHIP_CMD_SET_TRANSMIT_STATE,
 
-	// TODO: add calibration commands starting at 0xA0
+	/*
+	 * Not handled by the Thor's V02.09.001.01 application, which ignores
+	 * it (and has no 0xA0-0xAF calibration commands either); only sent
+	 * when userspace asks for it, for units whose factory data needs it.
+	 */
 	MOORECHIP_CMD_SET_LEFT_STICK_AXIS_SWAP = 0xB0,
 
 	MOORECHIP_CMD_UPGRADE_START = 0xE9,
@@ -175,6 +203,12 @@ struct moorechip_driver {
 	u8 seq;
 	struct moorechip_key_data last_keys;
 	/*
+	 * The bootloader acknowledged SET_APP_FLAG and we sent a NOP: the
+	 * reply to it means the new application runs. Only accessed from
+	 * receive_buf, or while the port is closed.
+	 */
+	bool awaiting_app_nop;
+	/*
 	 * False until the first status frame after power on: that frame is
 	 * then reported in full instead of only its changes. Only accessed
 	 * from receive_buf, or while the port is closed.
@@ -286,13 +320,16 @@ static int moorechip_get_firmware_version(struct moorechip_driver *moorechip)
 	return moorechip_send_cmd(moorechip, MOORECHIP_TYPE_CMD, &cmd, sizeof(cmd));
 }
 
-static int moorechip_set_parameter(struct moorechip_driver *moorechip, u32 debounce, u32 frame_rate)
+static int moorechip_set_parameter(struct moorechip_driver *moorechip)
 {
+	u32 debounce_val = clamp_t(unsigned int, READ_ONCE(debounce), 1, 1000);
+	s32 frame_rate_val = max(READ_ONCE(frame_rate), -1);
+
 	struct moorechip_parameter param = {
 		.cmd = MOORECHIP_CMD_SET_PARAMETER,
 		.data1 = 1, // must be 1, hardcoded in the firmware
-		.debounce = __cpu_to_be32(debounce),
-		.frame_rate = __cpu_to_be32(frame_rate)
+		.debounce = __cpu_to_be32(debounce_val),
+		.frame_rate = __cpu_to_be32((u32)frame_rate_val)
 	};
 
 	return moorechip_send_cmd(moorechip, MOORECHIP_TYPE_CMD, &param, sizeof(param));
@@ -372,7 +409,7 @@ static int moorechip_upgrade_done(struct moorechip_driver *moorechip)
 		return ret;
 	msleep(100);
 
-	ret = moorechip_set_parameter(moorechip, 40, 7);
+	ret = moorechip_set_parameter(moorechip);
 	if (ret)
 		return ret;
 	msleep(100);
@@ -636,10 +673,17 @@ static int moorechip_process_frame(struct moorechip_driver *moorechip,
 						dev_err(dev, "Unexpected nop response!\n");
 
 					/*
-					 * We should only receive a NOP when the fw
-					 * upgrade is done. Resetting the MCU sleeps,
+					 * The application also sends a NOP every
+					 * 500 ms until it gets SET_PARAMETER, which
+					 * at boot can be a while (the firmware version
+					 * check waits for the firmware loader). Only
+					 * the one answering our NOP after an upgrade
+					 * means it is done. Resetting the MCU sleeps,
 					 * so do it in fw_work.
 					 */
+					if (!moorechip->awaiting_app_nop)
+						break;
+					moorechip->awaiting_app_nop = false;
 					moorechip_queue_fw_work(moorechip,
 								MOORECHIP_FW_PENDING_RESET);
 					break;
@@ -670,11 +714,14 @@ static int moorechip_process_frame(struct moorechip_driver *moorechip,
 				}
 				case MOORECHIP_CMD_GET_APP_SIZE:
 				{
-					if (hdr->datalen != 3) {
+					/* V02.09.001.01 replies with one byte. */
+					if (hdr->datalen == 2)
+						dev_dbg(dev, "APP SIZE: 0x%x\n", data[1]);
+					else if (hdr->datalen == 3)
+						dev_dbg(dev, "APP SIZE: 0x%x\n",
+							get_unaligned_le16(&data[1]));
+					else
 						dev_err(dev, "Unexpected get app size response!\n");
-						break;
-					}
-					dev_dbg(dev, "APP SIZE: 0x%x\n", *(u16 *)&data[1]);
 					break;
 				}
 				case MOORECHIP_CMD_SET_PROCESSING_STATE:
@@ -742,6 +789,7 @@ static int moorechip_process_frame(struct moorechip_driver *moorechip,
 				{
 					dev_dbg(dev, "ACK: upgrade set app flag\n");
 
+					moorechip->awaiting_app_nop = true;
 					moorechip_nop(moorechip);
 					break;
 				}
@@ -1087,6 +1135,7 @@ static void moorechip_close_port_locked(struct moorechip_driver *moorechip)
 	moorechip_report_neutral(moorechip);
 	memset(&moorechip->last_keys, 0, sizeof(moorechip->last_keys));
 	moorechip->last_keys_valid = false;
+	moorechip->awaiting_app_nop = false;
 }
 
 static void moorechip_joystick_power_off_locked(
@@ -1181,7 +1230,7 @@ static int moorechip_joystick_power_on_locked(
 	if (READ_ONCE(moorechip->fw_recheck)) {
 		ret = moorechip_get_firmware_version(moorechip);
 	} else {
-		ret = moorechip_set_parameter(moorechip, 40, 7);
+		ret = moorechip_set_parameter(moorechip);
 		if (!ret) {
 			msleep(100);
 			ret = moorechip_set_input_processing_enabled(moorechip,
