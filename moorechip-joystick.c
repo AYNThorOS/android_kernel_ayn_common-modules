@@ -115,6 +115,13 @@ enum moorechip_keys {
 	MOORECHIP_BTN_BACK = (1 << 15)
 };
 
+#define MOORECHIP_DPAD_MASK	(MOORECHIP_BTN_UP | MOORECHIP_BTN_DOWN | \
+				 MOORECHIP_BTN_LEFT | MOORECHIP_BTN_RIGHT)
+
+/* Bits in moorechip_driver.fw_pending: MCU replies handled in fw_work. */
+#define MOORECHIP_FW_PENDING_VERSION	0
+#define MOORECHIP_FW_PENDING_RESET	1
+
 enum moorechip_ignore_extra {
 	MOORECHIP_IGNORE_LEFT_TRIGGER = (1 << 16),
 	MOORECHIP_IGNORE_RIGHT_TRIGGER = (1 << 17),
@@ -167,6 +174,12 @@ struct moorechip_driver {
 	int digital_trigger_threshold;
 	u8 seq;
 	struct moorechip_key_data last_keys;
+	/*
+	 * False until the first status frame after power on: that frame is
+	 * then reported in full instead of only its changes. Only accessed
+	 * from receive_buf, or while the port is closed.
+	 */
+	bool last_keys_valid;
 	struct moorechip_stick_calib calib_stick_left;
 	struct moorechip_stick_calib calib_stick_right;
 	struct moorechip_trigger_calib calib_trigger_left;
@@ -193,7 +206,18 @@ struct moorechip_driver {
 	bool stopping;
 	bool fw_recheck;
 	bool left_stick_axis_swap;
+	/* Whether we hold an enable on vdd_reg; protected by lock. */
+	bool vdd_on;
+	/* Incremented on every power on; protected by lock. */
+	unsigned int power_gen;
+	/*
+	 * Ordered: power_work and fw_work never run concurrently, and run in
+	 * the order they were queued.
+	 */
+	struct workqueue_struct *wq;
 	struct work_struct power_work;
+	struct work_struct fw_work;
+	unsigned long fw_pending;
 	/* Only accessed from receive_buf, or while the port is closed. */
 	u8 rx_buf[MOORECHIP_RX_BUF_LEN];
 	size_t rx_len;
@@ -360,12 +384,22 @@ static int moorechip_upgrade_done(struct moorechip_driver *moorechip)
 	return ret;
 }
 
-static s32 moorechip_map_stick_val(struct moorechip_abs_calib *cal, s32 val)
+/*
+ * Raw values within @deadzone of @center map to exactly 0. Outside it the
+ * remaining span up to @min / @max is rescaled to the full output range, so
+ * the output starts at 0 at the deadzone edge (no jump) and reaches full
+ * scale at @min / @max.
+ *
+ * The calibration can be rewritten through sysfs while frames are processed,
+ * so read each field once and validate the local copies before dividing.
+ */
+static s32 moorechip_map_stick_val(const struct moorechip_abs_calib *cal,
+				   s32 val)
 {
-	s32 center = cal->center;
-	s32 min = cal->min;
-	s32 max = cal->max;
-	s32 dz = cal->deadzone;
+	s32 center = READ_ONCE(cal->center);
+	s32 min = READ_ONCE(cal->min);
+	s32 max = READ_ONCE(cal->max);
+	s32 dz = READ_ONCE(cal->deadzone);
 	s32 new_val;
 
 	if (dz < 0 || min >= center || max <= center)
@@ -388,17 +422,154 @@ static s32 moorechip_map_stick_val(struct moorechip_abs_calib *cal, s32 val)
 	return new_val;
 }
 
-static s32 moorechip_map_trigger_val(struct moorechip_trigger_calib *cal, s32 val)
+/*
+ * @max is the raw value at rest (output 0) and @min the raw value when fully
+ * pressed (output MOORECHIP_MAX_TRIGGER_MAG). With min < max the raw value
+ * falls when the trigger is pressed; min > max describes a trigger whose raw
+ * value rises when pressed. Raw values beyond either end are clamped.
+ */
+static s32 moorechip_map_trigger_val(const struct moorechip_trigger_calib *cal,
+				     s32 val)
 {
-	s32 min = cal->min;
-	s32 max = cal->max;
+	s32 pressed = READ_ONCE(cal->min);
+	s32 rest = READ_ONCE(cal->max);
 
-	if (max <= min)
+	if (pressed == rest)
 		return 0;
 
-	val = clamp(val, min, max);
+	if (pressed < rest)
+		val = clamp(val, pressed, rest);
+	else
+		val = clamp(val, rest, pressed);
 
-	return (max - val) * MOORECHIP_MAX_TRIGGER_MAG / (max - min);
+	return (rest - val) * MOORECHIP_MAX_TRIGGER_MAG / (rest - pressed);
+}
+
+static void moorechip_queue_fw_work(struct moorechip_driver *moorechip,
+				    int bit)
+{
+	set_bit(bit, &moorechip->fw_pending);
+	queue_work(moorechip->wq, &moorechip->fw_work);
+}
+
+/*
+ * The MCU acknowledged the end of a firmware upgrade: reset it into the new
+ * application and start reporting again.
+ */
+static void moorechip_upgrade_reset_locked(struct moorechip_driver *moorechip)
+{
+	struct device *dev = &moorechip->serdev->dev;
+	int rc;
+
+	if (moorechip->reset_gpio >= 0) {
+		gpio_direction_output(moorechip->reset_gpio, 0);
+		msleep(100);
+		gpio_direction_output(moorechip->reset_gpio, 1);
+		msleep(100);
+	} else {
+		if (moorechip->vdd_on) {
+			regulator_disable(moorechip->vdd_reg);
+			moorechip->vdd_on = false;
+		}
+		msleep(100);
+
+		rc = regulator_enable(moorechip->vdd_reg);
+		if (rc) {
+			dev_err(dev, "Failed to enable joystick vdd regulator: %d\n",
+				rc);
+			return;
+		}
+		moorechip->vdd_on = true;
+		msleep(100);
+	}
+
+	moorechip_upgrade_done(moorechip);
+}
+
+/*
+ * Handles the MCU replies that need to sleep or load files, which must not
+ * be done in receive_buf (the tty flip buffer work). Runs on the ordered
+ * workqueue, so never concurrently with power_work.
+ */
+static void moorechip_fw_work(struct work_struct *work)
+{
+	struct moorechip_driver *moorechip =
+		container_of(work, struct moorechip_driver, fw_work);
+	struct device *dev = &moorechip->serdev->dev;
+	char version[sizeof(moorechip->firmware_version)];
+	const struct firmware *ver, *fw = NULL;
+	bool upgrade = true;
+	unsigned int gen;
+	int rc;
+
+	mutex_lock(&moorechip->lock);
+	if (test_and_clear_bit(MOORECHIP_FW_PENDING_RESET,
+			       &moorechip->fw_pending) && moorechip->active)
+		moorechip_upgrade_reset_locked(moorechip);
+
+	if (!test_and_clear_bit(MOORECHIP_FW_PENDING_VERSION,
+				&moorechip->fw_pending) || !moorechip->active) {
+		mutex_unlock(&moorechip->lock);
+		return;
+	}
+	gen = moorechip->power_gen;
+	memcpy(version, moorechip->firmware_version, sizeof(version));
+	version[sizeof(version) - 1] = '\0';
+	mutex_unlock(&moorechip->lock);
+
+	/*
+	 * Do not block power off (suspend, remove) on the firmware loader:
+	 * load the files unlocked and recheck the power state afterwards.
+	 */
+
+	/* A version starting with 'B' means the MCU is in its bootloader. */
+	if (version[0] != 'B') {
+		rc = request_firmware(&ver, "mcuapp_firmware.txt", dev);
+		if (rc < 0) {
+			dev_err(dev, "Failed to get firmware version: %d\n", rc);
+			upgrade = false;
+		} else {
+			if (!strncmp(ver->data, &version[4], ver->size)) {
+				dev_dbg(dev, "Version matches.\n");
+				upgrade = false;
+			} else {
+				dev_info(dev, "Version mismatch. Upgrading the firmware.\n");
+			}
+			release_firmware(ver);
+		}
+	}
+
+	if (upgrade) {
+		rc = request_firmware(&fw, "mcuapp_firmware.bin", dev);
+		if (rc < 0) {
+			dev_err(dev, "Failed to get firmware: %d\n", rc);
+			fw = NULL;
+		}
+	}
+
+	mutex_lock(&moorechip->lock);
+	if (!moorechip->active || moorechip->power_gen != gen) {
+		/* Powered off meanwhile; the next power on checks again. */
+		mutex_unlock(&moorechip->lock);
+		release_firmware(fw);
+		return;
+	}
+
+	if (fw) {
+		/*
+		 * Publish the image before starting the upgrade: receive_buf
+		 * sends it in chunks as the MCU acknowledges the steps.
+		 */
+		moorechip->fw_sent = 0;
+		smp_store_release(&moorechip->fw, fw);
+		rc = moorechip_upgrade_start(moorechip);
+		if (rc)
+			dev_err(dev, "Failed to start firmware upgrade: %d\n",
+				rc);
+	} else {
+		moorechip_upgrade_done(moorechip);
+	}
+	mutex_unlock(&moorechip->lock);
 }
 
 /*
@@ -464,33 +635,17 @@ static int moorechip_process_frame(struct moorechip_driver *moorechip,
 					if (hdr->datalen != 1)
 						dev_err(dev, "Unexpected nop response!\n");
 
-					// We sould only receive a NOP when the fw upgrade is done
-					if (moorechip->reset_gpio >= 0) {
-						gpio_direction_output(moorechip->reset_gpio, 0);
-						msleep(100);
-						gpio_direction_output(moorechip->reset_gpio, 1);
-						msleep(100);
-					} else {
-						int rc;
-
-						regulator_disable(moorechip->vdd_reg);
-						msleep(100);
-
-						rc = regulator_enable(moorechip->vdd_reg);
-						if (rc) {
-							dev_err(dev, "Failed to enable joystick vdd regulator\n");
-							break;
-						}
-						msleep(100);
-					}
-
-					moorechip_upgrade_done(moorechip);
+					/*
+					 * We should only receive a NOP when the fw
+					 * upgrade is done. Resetting the MCU sleeps,
+					 * so do it in fw_work.
+					 */
+					moorechip_queue_fw_work(moorechip,
+								MOORECHIP_FW_PENDING_RESET);
 					break;
 				}
 				case MOORECHIP_CMD_GET_VERSION:
 				{
-					int rc;
-					const struct firmware *ver;
 					if (hdr->datalen > sizeof(moorechip->firmware_version)) {
 						dev_err(dev, "Unexpected version response!\n");
 						break;
@@ -499,36 +654,9 @@ static int moorechip_process_frame(struct moorechip_driver *moorechip,
 					memcpy(moorechip->firmware_version, &data[1], hdr->datalen - 1);
 					dev_info(dev, "Firmware version: %s\n", moorechip->firmware_version);
 
-					// check if we are in bootloader
-					if (moorechip->firmware_version[0] != 'B') {
-						rc = request_firmware(&ver, "mcuapp_firmware.txt", dev);
-						if (rc < 0) {
-							dev_err(dev, "Failed to get firmware version: %d\n", rc);
-							moorechip_upgrade_done(moorechip);
-							break;
-						}
-
-						if (!strncmp(ver->data, &moorechip->firmware_version[4], ver->size)) {
-							dev_dbg(dev, "Version matches.\n");
-							release_firmware(ver);
-							moorechip_upgrade_done(moorechip);
-							break;
-						}
-						release_firmware(ver);
-
-						dev_info(dev, "Version mismatch. Upgrading the firmware.\n");
-					}
-
-					moorechip_upgrade_start(moorechip);
-
-					rc = request_firmware(&moorechip->fw, "mcuapp_firmware.bin", dev);
-					if (rc < 0) {
-						dev_err(dev, "Failed to get firmware: %d\n", rc);
-						moorechip_upgrade_done(moorechip);
-						break;
-					}
-					moorechip->fw_sent = 0;
-
+					/* request_firmware() sleeps: check in fw_work. */
+					moorechip_queue_fw_work(moorechip,
+								MOORECHIP_FW_PENDING_VERSION);
 					break;
 				}
 				case MOORECHIP_CMD_SET_PARAMETER:
@@ -571,9 +699,11 @@ static int moorechip_process_frame(struct moorechip_driver *moorechip,
 				}
 				case MOORECHIP_CMD_UPGRADE_STATE_REPORT:
 				{
+					const struct firmware *fw = smp_load_acquire(&moorechip->fw);
+
 					dev_dbg(dev, "ACK: upgrade state report\n");
-					if (moorechip->fw)
-						moorechip_upgrade_set_parameter(moorechip, moorechip->fw->size);
+					if (fw)
+						moorechip_upgrade_set_parameter(moorechip, fw->size);
 					break;
 				}
 				case MOORECHIP_CMD_UPGRADE_SET_PARAMETER:
@@ -583,19 +713,21 @@ static int moorechip_process_frame(struct moorechip_driver *moorechip,
 				}
 				case MOORECHIP_CMD_UPGRADE_SUCCESS:
 				{
+					const struct firmware *fw = smp_load_acquire(&moorechip->fw);
+
 					dev_dbg(dev, "ACK: upgrade success\n");
 
-					if (moorechip->fw) {
-						if (moorechip->fw_sent != moorechip->fw->size) {
-							int len = moorechip->fw->size - moorechip->fw_sent;
+					if (fw) {
+						if (moorechip->fw_sent != fw->size) {
+							int len = fw->size - moorechip->fw_sent;
 							if (len > 256)
 								len = 256;
 
-							moorechip_upgrade_send_chunk(moorechip, &moorechip->fw->data[moorechip->fw_sent], len);
+							moorechip_upgrade_send_chunk(moorechip, &fw->data[moorechip->fw_sent], len);
 							moorechip->fw_sent += len;
 						} else {
-							release_firmware(moorechip->fw);
-							moorechip->fw = NULL;
+							WRITE_ONCE(moorechip->fw, NULL);
+							release_firmware(fw);
 							moorechip_upgrade_save_last_frame(moorechip);
 						}
 					}
@@ -620,6 +752,8 @@ static int moorechip_process_frame(struct moorechip_driver *moorechip,
 		{
 			struct moorechip_key_data *last_keys = &moorechip->last_keys;
 			const struct moorechip_key_data *key_data = (const struct moorechip_key_data *) &buf[sizeof(struct moorechip_header)];
+			/* First frame after power on: report everything. */
+			bool force = !moorechip->last_keys_valid;
 			u16 changed_keys;
 			u16 keys;
 
@@ -629,16 +763,26 @@ static int moorechip_process_frame(struct moorechip_driver *moorechip,
 			}
 
 			keys = key_data->keys;
-			changed_keys = (last_keys->keys ^ keys) & ~moorechip->ignore_mask;
+			if (force)
+				changed_keys = (u16)~moorechip->ignore_mask;
+			else
+				changed_keys = (last_keys->keys ^ keys) & ~moorechip->ignore_mask;
 
-			if (changed_keys & MOORECHIP_BTN_UP)
-				input_report_abs(moorechip->input, ABS_HAT0Y, -(!!(keys & MOORECHIP_BTN_UP)));
-			if (changed_keys & MOORECHIP_BTN_DOWN)
-				input_report_abs(moorechip->input, ABS_HAT0Y, !!(keys & MOORECHIP_BTN_DOWN));
-			if (changed_keys & MOORECHIP_BTN_LEFT)
-				input_report_abs(moorechip->input, ABS_HAT0X, -(!!(keys & MOORECHIP_BTN_LEFT)));
-			if (changed_keys & MOORECHIP_BTN_RIGHT)
-				input_report_abs(moorechip->input, ABS_HAT0X, !!(keys & MOORECHIP_BTN_RIGHT));
+			/*
+			 * Each HAT axis is shared by two buttons, so derive it
+			 * from both whenever either changes: with UP held,
+			 * pressing and releasing DOWN must end at -1, not 0.
+			 */
+			if (changed_keys & MOORECHIP_DPAD_MASK) {
+				u16 dpad = keys & ~moorechip->ignore_mask;
+
+				input_report_abs(moorechip->input, ABS_HAT0X,
+						 !!(dpad & MOORECHIP_BTN_RIGHT) -
+						 !!(dpad & MOORECHIP_BTN_LEFT));
+				input_report_abs(moorechip->input, ABS_HAT0Y,
+						 !!(dpad & MOORECHIP_BTN_DOWN) -
+						 !!(dpad & MOORECHIP_BTN_UP));
+			}
 			if (changed_keys & MOORECHIP_BTN_X)
 				input_report_key(moorechip->input, moorechip->layout_xbox ? BTN_WEST : BTN_NORTH, !!(keys & MOORECHIP_BTN_X));
 			if (changed_keys & MOORECHIP_BTN_Y)
@@ -670,11 +814,11 @@ static int moorechip_process_frame(struct moorechip_driver *moorechip,
 						moorechip->digital_trigger_threshold;
 					bool now_active = moorechip_map_trigger_val(&moorechip->calib_trigger_left, key_data->left_trigger) >
 						moorechip->digital_trigger_threshold;
-					if (last_active != now_active)
+					if (force || last_active != now_active)
 						input_report_key(moorechip->input, BTN_TL2, now_active);
 				}
 				if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_ANALOG) {
-					if (last_keys->left_trigger != key_data->left_trigger)
+					if (force || last_keys->left_trigger != key_data->left_trigger)
 						input_report_abs(moorechip->input, ABS_Z,
 							moorechip_map_trigger_val(&moorechip->calib_trigger_left, key_data->left_trigger));
 				}
@@ -686,33 +830,34 @@ static int moorechip_process_frame(struct moorechip_driver *moorechip,
 						moorechip->digital_trigger_threshold;
 					bool now_active = moorechip_map_trigger_val(&moorechip->calib_trigger_right, key_data->right_trigger) >
 						moorechip->digital_trigger_threshold;
-					if (last_active != now_active)
+					if (force || last_active != now_active)
 						input_report_key(moorechip->input, BTN_TR2, now_active);
 				}
 				if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_ANALOG) {
-					if (last_keys->right_trigger != key_data->right_trigger)
+					if (force || last_keys->right_trigger != key_data->right_trigger)
 						input_report_abs(moorechip->input, ABS_RZ,
 							moorechip_map_trigger_val(&moorechip->calib_trigger_right, key_data->right_trigger));
 				}
 			}
 
 			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_LEFT_STICK)) {
-				if (last_keys->left_joystick_x != key_data->left_joystick_x)
+				if (force || last_keys->left_joystick_x != key_data->left_joystick_x)
 					input_report_abs(moorechip->input, ABS_X, moorechip_map_stick_val(&moorechip->calib_stick_left.x, key_data->left_joystick_x));
-				if (last_keys->left_joystick_y != key_data->left_joystick_y)
+				if (force || last_keys->left_joystick_y != key_data->left_joystick_y)
 					input_report_abs(moorechip->input, ABS_Y, moorechip_map_stick_val(&moorechip->calib_stick_left.y, key_data->left_joystick_y));
 			}
 
 			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_RIGHT_STICK)) {
-				if (last_keys->right_joystick_x != key_data->right_joystick_x)
+				if (force || last_keys->right_joystick_x != key_data->right_joystick_x)
 					input_report_abs(moorechip->input, ABS_RX, moorechip_map_stick_val(&moorechip->calib_stick_right.x, key_data->right_joystick_x));
-				if (last_keys->right_joystick_y != key_data->right_joystick_y)
+				if (force || last_keys->right_joystick_y != key_data->right_joystick_y)
 					input_report_abs(moorechip->input, ABS_RY, moorechip_map_stick_val(&moorechip->calib_stick_right.y, key_data->right_joystick_y));
 			}
 
 			input_sync(moorechip->input);
 
 			memcpy(last_keys, key_data, sizeof(*key_data));
+			moorechip->last_keys_valid = true;
 		}
 	}
 
@@ -890,6 +1035,60 @@ static int moorechip_joystick_register_input(struct moorechip_driver *moorechip)
 	return input_register_device(moorechip->input);
 }
 
+/*
+ * Report everything the MCU drives as released / at rest: the buttons up,
+ * the HAT centred, the triggers at 0 and the sticks at their rest output
+ * (moorechip_map_stick_val() maps the centre to 0). Events the device does
+ * not support (ABS_Z/ABS_RZ in digital trigger mode) are dropped by the
+ * input core, as are values that do not change.
+ */
+static void moorechip_report_neutral(struct moorechip_driver *moorechip)
+{
+	static const unsigned int keys[] = {
+		BTN_NORTH, BTN_WEST, BTN_EAST, BTN_SOUTH, BTN_TL, BTN_TR,
+		BTN_SELECT, BTN_START, BTN_THUMBL, BTN_THUMBR, KEY_HOME,
+		KEY_BACK, BTN_TL2, BTN_TR2,
+	};
+	static const unsigned int axes[] = {
+		ABS_HAT0X, ABS_HAT0Y, ABS_Z, ABS_RZ, ABS_X, ABS_Y, ABS_RX,
+		ABS_RY,
+	};
+	struct input_dev *input = moorechip->input;
+	int i;
+
+	if (!input)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(keys); i++)
+		input_report_key(input, keys[i], 0);
+	for (i = 0; i < ARRAY_SIZE(axes); i++)
+		input_report_abs(input, axes[i], 0);
+	input_sync(input);
+}
+
+static void moorechip_close_port_locked(struct moorechip_driver *moorechip)
+{
+	WRITE_ONCE(moorechip->active, false);
+	/*
+	 * Closing the port cancels the tty buffer work synchronously, so
+	 * receive_buf is not running any more and will not run again until
+	 * the next power on.
+	 */
+	serdev_device_close(moorechip->serdev);
+
+	/* MCU replies of this power cycle that fw_work did not handle yet. */
+	clear_bit(MOORECHIP_FW_PENDING_VERSION, &moorechip->fw_pending);
+	clear_bit(MOORECHIP_FW_PENDING_RESET, &moorechip->fw_pending);
+
+	/*
+	 * Release whatever was held when the MCU went down, and make the
+	 * first status frame after the next power on report everything.
+	 */
+	moorechip_report_neutral(moorechip);
+	memset(&moorechip->last_keys, 0, sizeof(moorechip->last_keys));
+	moorechip->last_keys_valid = false;
+}
+
 static void moorechip_joystick_power_off_locked(
 		struct moorechip_driver *moorechip)
 {
@@ -899,8 +1098,7 @@ static void moorechip_joystick_power_off_locked(
 	if (!moorechip->active)
 		return;
 
-	WRITE_ONCE(moorechip->active, false);
-	serdev_device_close(moorechip->serdev);
+	moorechip_close_port_locked(moorechip);
 	if (moorechip->reset_gpio >= 0)
 		gpio_direction_output(moorechip->reset_gpio, 0);
 	if (moorechip->boot_gpio >= 0)
@@ -918,10 +1116,14 @@ static void moorechip_joystick_power_off_locked(
 		dev_warn(dev,
 			 "Failed to disable joystick levelshifter regulator: %d\n",
 			 ret);
-	ret = regulator_disable(moorechip->vdd_reg);
-	if (ret)
-		dev_warn(dev, "Failed to disable joystick vdd regulator: %d\n",
-			 ret);
+	if (moorechip->vdd_on) {
+		ret = regulator_disable(moorechip->vdd_reg);
+		if (ret)
+			dev_warn(dev,
+				 "Failed to disable joystick vdd regulator: %d\n",
+				 ret);
+		moorechip->vdd_on = false;
+	}
 }
 
 static int moorechip_joystick_power_on_locked(
@@ -933,6 +1135,8 @@ static int moorechip_joystick_power_on_locked(
 	if (moorechip->active)
 		return 0;
 
+	moorechip->power_gen++;
+
 	if (moorechip->boot_gpio >= 0)
 		gpio_direction_output(moorechip->boot_gpio, 0);
 	if (moorechip->reset_gpio >= 0)
@@ -943,6 +1147,7 @@ static int moorechip_joystick_power_on_locked(
 		dev_err(dev, "Failed to enable joystick vdd regulator: %d\n", ret);
 		return ret;
 	}
+	moorechip->vdd_on = true;
 
 	ret = regulator_enable(moorechip->levelshifter_reg);
 	if (ret) {
@@ -993,14 +1198,14 @@ static int moorechip_joystick_power_on_locked(
 	return 0;
 
 err_close:
-	WRITE_ONCE(moorechip->active, false);
-	serdev_device_close(moorechip->serdev);
+	moorechip_close_port_locked(moorechip);
 	if (moorechip->reset_gpio >= 0)
 		gpio_direction_output(moorechip->reset_gpio, 0);
 err_disable_levelshifter:
 	regulator_disable(moorechip->levelshifter_reg);
 err_disable_vdd:
 	regulator_disable(moorechip->vdd_reg);
+	moorechip->vdd_on = false;
 	return ret;
 }
 
@@ -1084,21 +1289,24 @@ static void moorechip_panel_event_notifier_callback(
 		moorechip->panel_on[panel_idx] = panel_on;
 		moorechip->panel_event_seen[panel_idx] = true;
 		if (!moorechip->system_suspended)
-			schedule_work(&moorechip->power_work);
+			queue_work(moorechip->wq, &moorechip->power_work);
 	}
 	spin_unlock_irqrestore(&moorechip->power_state_lock, flags);
 }
 
-static int moorechip_register_panel_notifier_one(
-		struct moorechip_driver *moorechip, const char *property,
-		enum panel_event_notifier_tag tag,
-		enum panel_event_notifier_client client, void **cookie,
-		bool required)
+/*
+ * Looks up the panel @property points to. Sets *@panel to NULL and returns 0
+ * if the property is absent and not @required. May return -EPROBE_DEFER.
+ */
+static int moorechip_find_panel(struct moorechip_driver *moorechip,
+				const char *property, bool required,
+				struct drm_panel **panel)
 {
 	struct device *dev = &moorechip->serdev->dev;
 	struct device_node *panel_node;
-	struct drm_panel *panel;
-	int ret;
+	struct drm_panel *found;
+
+	*panel = NULL;
 
 	panel_node = of_parse_phandle(dev->of_node, property, 0);
 	if (!panel_node) {
@@ -1108,22 +1316,34 @@ static int moorechip_register_panel_notifier_one(
 					     property);
 	}
 
-	panel = of_drm_find_panel(panel_node);
+	found = of_drm_find_panel(panel_node);
 	of_node_put(panel_node);
-	if (IS_ERR(panel))
-		return dev_err_probe(dev, PTR_ERR(panel),
+	if (IS_ERR(found))
+		return dev_err_probe(dev, PTR_ERR(found),
 				     "Failed to find joystick %s\n", property);
 
-	*cookie = panel_event_notifier_register(
+	*panel = found;
+	return 0;
+}
+
+static int moorechip_register_panel_notifier_one(
+		struct moorechip_driver *moorechip, struct drm_panel *panel,
+		const char *property, enum panel_event_notifier_tag tag,
+		enum panel_event_notifier_client client, void **cookie)
+{
+	struct device *dev = &moorechip->serdev->dev;
+	void *entry;
+
+	entry = panel_event_notifier_register(
 		tag, client, panel,
 		moorechip_panel_event_notifier_callback, moorechip);
-	if (IS_ERR(*cookie)) {
-		ret = PTR_ERR(*cookie);
+	if (IS_ERR(entry)) {
 		*cookie = NULL;
-		return dev_err_probe(dev, ret,
+		return dev_err_probe(dev, PTR_ERR(entry),
 				     "Failed to register %s notifier\n", property);
 	}
 
+	*cookie = entry;
 	return 0;
 }
 
@@ -1158,27 +1378,35 @@ static void moorechip_stop_power_work(struct moorechip_driver *moorechip)
 	mutex_lock(&moorechip->lock);
 	moorechip_joystick_power_off_locked(moorechip);
 	mutex_unlock(&moorechip->lock);
+
+	/*
+	 * The port is closed now, so nothing can queue fw_work again; if it
+	 * is still pending it finds its bits cleared and does nothing.
+	 */
+	cancel_work_sync(&moorechip->fw_work);
 }
 
-static int moorechip_register_panel_notifier(struct moorechip_driver *moorechip)
+/* @panel_sec may be NULL: the joystick then follows the primary panel only. */
+static int moorechip_register_panel_notifier(struct moorechip_driver *moorechip,
+					     struct drm_panel *panel,
+					     struct drm_panel *panel_sec)
 {
 	int ret;
 
-	ret = moorechip_register_panel_notifier_one(moorechip, "panel",
+	ret = moorechip_register_panel_notifier_one(moorechip, panel, "panel",
 		PANEL_EVENT_NOTIFICATION_PRIMARY,
 		PANEL_EVENT_NOTIFIER_CLIENT_JOYSTICK,
-		&moorechip->notifier_cookie, true);
+		&moorechip->notifier_cookie);
 	if (ret)
 		return ret;
 
-	ret = moorechip_register_panel_notifier_one(moorechip,
+	if (!panel_sec)
+		return 0;
+
+	ret = moorechip_register_panel_notifier_one(moorechip, panel_sec,
 		"secondary-panel", PANEL_EVENT_NOTIFICATION_SECONDARY,
 		PANEL_EVENT_NOTIFIER_CLIENT_JOYSTICK_SEC,
-		&moorechip->notifier_cookie_sec, false);
-	if (ret == -EPROBE_DEFER) {
-		moorechip_unregister_panel_notifiers(moorechip);
-		return ret;
-	}
+		&moorechip->notifier_cookie_sec);
 	if (ret)
 		dev_warn(&moorechip->serdev->dev,
 			 "Secondary panel notifier unavailable, continuing primary-only: %d\n",
@@ -1216,9 +1444,12 @@ static bool moorechip_stick_calib_valid(const struct moorechip_stick_calib *cal)
 	       moorechip_abs_calib_valid(&cal->y);
 }
 
+/* min > max is allowed, see moorechip_map_trigger_val(). */
 static bool moorechip_trigger_calib_valid(const struct moorechip_trigger_calib *cal)
 {
-	return cal->min >= 0 && cal->max <= U16_MAX && cal->max > cal->min;
+	return cal->min >= 0 && cal->min <= U16_MAX &&
+	       cal->max >= 0 && cal->max <= U16_MAX &&
+	       cal->min != cal->max;
 }
 
 static ssize_t set_calibration(struct device *dev,
@@ -1596,10 +1827,125 @@ static const struct attribute_group *moorechip_attr_groups[] = {
 	NULL
 };
 
+static void moorechip_set_default_calib(struct moorechip_driver *moorechip)
+{
+	static const struct moorechip_abs_calib stick = {
+		.min = -1350,
+		.max = 1350,
+		.center = 0,
+		.deadzone = 0,
+	};
+	/* Rest at 1900, fully pressed at 0: see moorechip_map_trigger_val(). */
+	static const struct moorechip_trigger_calib trigger = {
+		.min = 0,
+		.max = 1900,
+	};
+
+	moorechip->calib_stick_left.x = stick;
+	moorechip->calib_stick_left.y = stick;
+	moorechip->calib_stick_right.x = stick;
+	moorechip->calib_stick_right.y = stick;
+	moorechip->calib_trigger_left = trigger;
+	moorechip->calib_trigger_right = trigger;
+}
+
+/*
+ * Default calibration: built-in values, overridden per field by the device
+ * tree. A calibration written to the "calibration" sysfs node (restored by
+ * the HAL at boot) replaces all of it.
+ */
+static void moorechip_read_calib_dt(struct moorechip_driver *moorechip)
+{
+	struct device *dev = &moorechip->serdev->dev;
+	struct device_node *np = dev->of_node;
+
+	moorechip_set_default_calib(moorechip);
+
+	of_property_read_s32(np, "moorechip,stick-left-x-min", &moorechip->calib_stick_left.x.min);
+	of_property_read_s32(np, "moorechip,stick-left-x-max", &moorechip->calib_stick_left.x.max);
+	of_property_read_s32(np, "moorechip,stick-left-x-center", &moorechip->calib_stick_left.x.center);
+	of_property_read_s32(np, "moorechip,stick-left-x-deadzone", &moorechip->calib_stick_left.x.deadzone);
+	of_property_read_s32(np, "moorechip,stick-left-y-min", &moorechip->calib_stick_left.y.min);
+	of_property_read_s32(np, "moorechip,stick-left-y-max", &moorechip->calib_stick_left.y.max);
+	of_property_read_s32(np, "moorechip,stick-left-y-center", &moorechip->calib_stick_left.y.center);
+	of_property_read_s32(np, "moorechip,stick-left-y-deadzone", &moorechip->calib_stick_left.y.deadzone);
+	of_property_read_s32(np, "moorechip,stick-right-x-min", &moorechip->calib_stick_right.x.min);
+	of_property_read_s32(np, "moorechip,stick-right-x-max", &moorechip->calib_stick_right.x.max);
+	of_property_read_s32(np, "moorechip,stick-right-x-center", &moorechip->calib_stick_right.x.center);
+	of_property_read_s32(np, "moorechip,stick-right-x-deadzone", &moorechip->calib_stick_right.x.deadzone);
+	of_property_read_s32(np, "moorechip,stick-right-y-min", &moorechip->calib_stick_right.y.min);
+	of_property_read_s32(np, "moorechip,stick-right-y-max", &moorechip->calib_stick_right.y.max);
+	of_property_read_s32(np, "moorechip,stick-right-y-center", &moorechip->calib_stick_right.y.center);
+	of_property_read_s32(np, "moorechip,stick-right-y-deadzone", &moorechip->calib_stick_right.y.deadzone);
+	of_property_read_s32(np, "moorechip,trigger-left-min", &moorechip->calib_trigger_left.min);
+	of_property_read_s32(np, "moorechip,trigger-left-max", &moorechip->calib_trigger_left.max);
+	of_property_read_s32(np, "moorechip,trigger-right-min", &moorechip->calib_trigger_right.min);
+	of_property_read_s32(np, "moorechip,trigger-right-max", &moorechip->calib_trigger_right.max);
+
+	if (!moorechip_stick_calib_valid(&moorechip->calib_stick_left) ||
+	    !moorechip_stick_calib_valid(&moorechip->calib_stick_right) ||
+	    !moorechip_trigger_calib_valid(&moorechip->calib_trigger_left) ||
+	    !moorechip_trigger_calib_valid(&moorechip->calib_trigger_right)) {
+		dev_warn(dev, "Invalid calibration in the device tree, using the built-in defaults\n");
+		moorechip_set_default_calib(moorechip);
+	}
+}
+
+/* Optional M0/M1 key: *@key is left NULL if the device tree has none. */
+static int moorechip_get_m_key(struct device *dev, const char *con_id,
+			       struct gpio_desc **key, int *irq)
+{
+	struct gpio_desc *desc;
+	int ret;
+
+	*key = NULL;
+
+	desc = devm_gpiod_get_optional(dev, con_id, GPIOD_IN);
+	if (IS_ERR(desc))
+		return dev_err_probe(dev, PTR_ERR(desc), "failed to get %s\n",
+				     con_id);
+	if (!desc)
+		return 0;
+
+	ret = gpiod_to_irq(desc);
+	if (ret < 0)
+		return dev_err_probe(dev, ret,
+				     "Unable to get irq number for %s\n", con_id);
+
+	*key = desc;
+	*irq = ret;
+	return 0;
+}
+
+static int moorechip_request_m_key_irq(struct moorechip_driver *moorechip,
+				       struct gpio_desc *key, int irq,
+				       const char *name)
+{
+	struct device *dev = &moorechip->serdev->dev;
+	int ret;
+
+	if (!key)
+		return 0;
+
+	ret = devm_request_threaded_irq(dev, irq, NULL, moorechip_gpio_isr,
+		IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+		name, moorechip);
+	if (ret < 0)
+		dev_err(dev, "Unable to claim %s irq: %d\n", name, ret);
+
+	return ret;
+}
+
+static void moorechip_destroy_wq(void *data)
+{
+	destroy_workqueue(data);
+}
+
 static int moorechip_joystick_probe(struct serdev_device *serdev)
 {
 	struct moorechip_driver *moorechip;
 	struct device *dev = &serdev->dev;
+	struct drm_panel *panel, *panel_sec;
 	struct device *joystick;
 	unsigned long flags;
 	int ret = 0;
@@ -1612,85 +1958,20 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 	mutex_init(&moorechip->lock);
 	spin_lock_init(&moorechip->power_state_lock);
 	INIT_WORK(&moorechip->power_work, moorechip_power_work);
+	INIT_WORK(&moorechip->fw_work, moorechip_fw_work);
 	moorechip->panel_on[0] = true;
 	moorechip->panel_on[1] = false;
 	moorechip->fw_recheck = true;
 	moorechip->seq = 0;
 	memset(&moorechip->last_keys, 0, sizeof(moorechip->last_keys));
-	moorechip->calib_stick_left.x.min = -1350;
-	moorechip->calib_stick_left.x.max = 1350;
-	moorechip->calib_stick_left.x.center = 0;
-	moorechip->calib_stick_left.y.min = -1350;
-	moorechip->calib_stick_left.y.max = 1350;
-	moorechip->calib_stick_left.y.center = 0;
-	moorechip->calib_stick_right.x.min = -1350;
-	moorechip->calib_stick_right.x.max = 1350;
-	moorechip->calib_stick_right.x.center = 0;
-	moorechip->calib_stick_right.y.min = -1350;
-	moorechip->calib_stick_right.y.max = 1350;
-	moorechip->calib_stick_right.y.center = 0;
-	moorechip->calib_trigger_left.min = 0;
-	moorechip->calib_trigger_left.max = 1900;
-	moorechip->calib_trigger_right.min = 0;
-	moorechip->calib_trigger_right.max = 1900;
-	of_property_read_u32(dev->of_node, "moorechip,stick-left-x-min", &moorechip->calib_stick_left.x.min);
-	of_property_read_u32(dev->of_node, "moorechip,stick-left-x-max", &moorechip->calib_stick_left.x.max);
-	of_property_read_u32(dev->of_node, "moorechip,stick-left-x-center", &moorechip->calib_stick_left.x.center);
-	of_property_read_u32(dev->of_node, "moorechip,stick-left-y-min", &moorechip->calib_stick_left.y.min);
-	of_property_read_u32(dev->of_node, "moorechip,stick-left-y-max", &moorechip->calib_stick_left.y.max);
-	of_property_read_u32(dev->of_node, "moorechip,stick-left-y-center", &moorechip->calib_stick_left.y.center);
-	of_property_read_u32(dev->of_node, "moorechip,stick-right-x-min", &moorechip->calib_stick_right.x.min);
-	of_property_read_u32(dev->of_node, "moorechip,stick-right-x-max", &moorechip->calib_stick_right.x.max);
-	of_property_read_u32(dev->of_node, "moorechip,stick-right-x-center", &moorechip->calib_stick_right.x.center);
-	of_property_read_u32(dev->of_node, "moorechip,stick-right-y-min", &moorechip->calib_stick_right.y.min);
-	of_property_read_u32(dev->of_node, "moorechip,stick-right-y-max", &moorechip->calib_stick_right.y.max);
-	of_property_read_u32(dev->of_node, "moorechip,stick-right-y-center", &moorechip->calib_stick_right.y.center);
-	of_property_read_u32(dev->of_node, "moorechip,trigger-left-min", &moorechip->calib_trigger_left.min);
-	of_property_read_u32(dev->of_node, "moorechip,trigger-left-max", &moorechip->calib_trigger_left.max);
-	of_property_read_u32(dev->of_node, "moorechip,trigger-right-min", &moorechip->calib_trigger_right.min);
-	of_property_read_u32(dev->of_node, "moorechip,trigger-right-max", &moorechip->calib_trigger_right.max);
+	moorechip->last_keys_valid = false;
+	moorechip_read_calib_dt(moorechip);
 	moorechip->trigger_mode = MOORECHIP_TRIGGER_MODE_BOTH;
 	moorechip->digital_trigger_threshold = MOORECHIP_MAX_TRIGGER_MAG / 2;
 	moorechip->ignore_mask = 0;
 	moorechip->fw = NULL;
 	moorechip->m0_code = BTN_C;
 	moorechip->m1_code = BTN_Z;
-
-	moorechip->vdd_reg = devm_regulator_get(dev, "vdd");
-	if (IS_ERR(moorechip->vdd_reg)) {
-		ret = PTR_ERR(moorechip->vdd_reg);
-		dev_err(dev, "Failed to get joystick vdd regulator\n");
-		return ret;
-	}
-
-	moorechip->levelshifter_reg = devm_regulator_get(dev, "levelshifter");
-	if (IS_ERR(moorechip->levelshifter_reg)) {
-		ret = PTR_ERR(moorechip->levelshifter_reg);
-		dev_err(dev, "Failed to get joystick levelshifter regulator\n");
-		return ret;
-	}
-
-	moorechip->boot_gpio = of_get_named_gpio(dev->of_node, "moorechip,boot-gpio", 0);
-	if (moorechip->boot_gpio >= 0) {
-		ret = devm_gpio_request(dev, moorechip->boot_gpio, "joystick-boot");
-		if (ret) {
-			dev_err(dev, "Failed to request gpio joystick-boot\n");
-			return ret;
-		}
-	}
-
-	moorechip->reset_gpio = of_get_named_gpio(dev->of_node, "moorechip,reset-gpio", 0);
-	if (moorechip->reset_gpio >= 0) {
-		ret = devm_gpio_request(dev, moorechip->reset_gpio, "joystick-reset");
-		if (ret) {
-			dev_err(dev, "Failed to request gpio joystick-reset\n");
-			return ret;
-		}
-	}
-
-	serdev_device_set_drvdata(serdev, moorechip);
-	serdev_device_set_client_ops(serdev, &moorechip_joystick_ops);
-	moorechip->input = NULL;
 
 	if (of_property_read_bool(dev->of_node, "moorechip,layout-xbox")) {
 		moorechip->layout_xbox = true;
@@ -1702,63 +1983,97 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 	}
 
 	/*
+	 * Do everything that can defer probing before the input device is
+	 * created, so that a deferred probe does not register and unregister
+	 * an input device every time.
+	 */
+	moorechip->vdd_reg = devm_regulator_get(dev, "vdd");
+	if (IS_ERR(moorechip->vdd_reg))
+		return dev_err_probe(dev, PTR_ERR(moorechip->vdd_reg),
+				     "Failed to get joystick vdd regulator\n");
+
+	moorechip->levelshifter_reg = devm_regulator_get(dev, "levelshifter");
+	if (IS_ERR(moorechip->levelshifter_reg))
+		return dev_err_probe(dev, PTR_ERR(moorechip->levelshifter_reg),
+				     "Failed to get joystick levelshifter regulator\n");
+
+	moorechip->boot_gpio = of_get_named_gpio(dev->of_node, "moorechip,boot-gpio", 0);
+	if (moorechip->boot_gpio == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
+	if (moorechip->boot_gpio >= 0) {
+		ret = devm_gpio_request(dev, moorechip->boot_gpio, "joystick-boot");
+		if (ret) {
+			dev_err(dev, "Failed to request gpio joystick-boot\n");
+			return ret;
+		}
+	}
+
+	moorechip->reset_gpio = of_get_named_gpio(dev->of_node, "moorechip,reset-gpio", 0);
+	if (moorechip->reset_gpio == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
+	if (moorechip->reset_gpio >= 0) {
+		ret = devm_gpio_request(dev, moorechip->reset_gpio, "joystick-reset");
+		if (ret) {
+			dev_err(dev, "Failed to request gpio joystick-reset\n");
+			return ret;
+		}
+	}
+
+	ret = moorechip_find_panel(moorechip, "panel", true, &panel);
+	if (ret)
+		return ret;
+
+	ret = moorechip_find_panel(moorechip, "secondary-panel", false,
+				   &panel_sec);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	if (ret)
+		dev_warn(dev, "Secondary panel unavailable, continuing primary-only: %d\n",
+			 ret);
+
+	ret = moorechip_get_m_key(dev, "m0_key", &moorechip->m0_key,
+				  &moorechip->m0_irq);
+	if (ret)
+		return ret;
+
+	ret = moorechip_get_m_key(dev, "m1_key", &moorechip->m1_key,
+				  &moorechip->m1_irq);
+	if (ret)
+		return ret;
+
+	serdev_device_set_drvdata(serdev, moorechip);
+	serdev_device_set_client_ops(serdev, &moorechip_joystick_ops);
+	moorechip->input = NULL;
+
+	/*
+	 * Freed by devres after remove() has cancelled the work items, and
+	 * after the input device is gone.
+	 */
+	moorechip->wq = alloc_ordered_workqueue("moorechip-joystick", 0);
+	if (!moorechip->wq)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, moorechip_destroy_wq, moorechip->wq);
+	if (ret)
+		return ret;
+
+	/*
 	 * Register the input device before requesting the M0/M1 IRQs: devres
 	 * releases in reverse order, so the IRQs are freed (and their handler
 	 * synchronised) before the input device goes away on unbind.
 	 */
 	ret = moorechip_joystick_register_input(moorechip);
 	if (ret)
-		goto err;
+		return ret;
 
-	moorechip->m0_key = devm_gpiod_get(dev, "m0_key", GPIOD_IN);
-	if (PTR_ERR(moorechip->m0_key) == -ENOENT) {
-		moorechip->m0_key = NULL;
-	} else if (IS_ERR(moorechip->m0_key)) {
-		ret = PTR_ERR(moorechip->m0_key);
-		dev_err(dev, "failed to get m0 key: %d\n", ret);
-		goto err;
-	} else {
-		ret = gpiod_to_irq(moorechip->m0_key);
-		if (ret < 0) {
-			dev_err(dev, "Unable to get irq number for m0 key: %d\n", ret);
-			goto err;
-		}
-		moorechip->m0_irq = ret;
+	ret = moorechip_request_m_key_irq(moorechip, moorechip->m0_key,
+					  moorechip->m0_irq, "m0_key");
+	if (ret)
+		return ret;
 
-		ret = devm_request_threaded_irq(dev, moorechip->m0_irq, NULL,
-			moorechip_gpio_isr,
-			IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-			"m0_key", moorechip);
-		if (ret < 0) {
-			dev_err(dev, "Unable to claim m0 key irq: %d\n", ret);
-			goto err;
-		}
-	}
-
-	moorechip->m1_key = devm_gpiod_get(dev, "m1_key", GPIOD_IN);
-	if (PTR_ERR(moorechip->m1_key) == -ENOENT) {
-		moorechip->m1_key = NULL;
-	} else if (IS_ERR(moorechip->m1_key)) {
-		ret = PTR_ERR(moorechip->m1_key);
-		dev_err(dev, "failed to get m1 key: %d\n", ret);
-		goto err;
-	} else {
-		ret = gpiod_to_irq(moorechip->m1_key);
-		if (ret < 0) {
-			dev_err(dev, "Unable to get irq number for m1 key: %d\n", ret);
-			goto err;
-		}
-		moorechip->m1_irq = ret;
-
-		ret = devm_request_threaded_irq(dev, moorechip->m1_irq, NULL,
-			moorechip_gpio_isr,
-			IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-			"m1_key", moorechip);
-		if (ret < 0) {
-			dev_err(dev, "Unable to claim m1 key irq: %d\n", ret);
-			goto err;
-		}
-	}
+	ret = moorechip_request_m_key_irq(moorechip, moorechip->m1_key,
+					  moorechip->m1_irq, "m1_key");
+	if (ret)
+		return ret;
 
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
 	moorechip->class = class_create("moorechip-joystick");
@@ -1768,7 +2083,7 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 	if (IS_ERR(moorechip->class)) {
 		ret = PTR_ERR(moorechip->class);
 		moorechip->class = NULL;
-		goto err;
+		return ret;
 	}
 
 	/*
@@ -1789,7 +2104,7 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 	 * queued power_work (which may have powered the MCU up), so take the
 	 * full teardown path.
 	 */
-	ret = moorechip_register_panel_notifier(moorechip);
+	ret = moorechip_register_panel_notifier(moorechip, panel, panel_sec);
 	if (ret)
 		goto err_stop_power_work;
 
@@ -1812,8 +2127,6 @@ err_stop_power_work:
 err_destroy_class:
 	class_destroy(moorechip->class);
 	moorechip->class = NULL;
-
-err:
 	return ret;
 }
 
@@ -1855,7 +2168,7 @@ static int __maybe_unused moorechip_joystick_resume(struct device *dev)
 	spin_lock_irqsave(&moorechip->power_state_lock, flags);
 	moorechip->system_suspended = false;
 	if (!moorechip->stopping)
-		schedule_work(&moorechip->power_work);
+		queue_work(moorechip->wq, &moorechip->power_work);
 	spin_unlock_irqrestore(&moorechip->power_state_lock, flags);
 
 	return 0;
