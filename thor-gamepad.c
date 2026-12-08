@@ -973,6 +973,18 @@ static int tg_check_image(struct tg *tg, const struct firmware *fw)
 	return 0;
 }
 
+/* Whether the cached HELLO reports exactly the bundled image. */
+static bool tg_hello_matches(const struct tg *tg)
+{
+	const struct tgp_hello_rsp *h = &tg->hello;
+
+	return tg->fw && tg->hello_valid &&
+	       le32_to_cpu(h->image_crc) == tg->fw_crc &&
+	       le32_to_cpu(h->image_crc_calc) == tg->fw_crc &&
+	       h->fw_major == tg->fw_ver[0] && h->fw_minor == tg->fw_ver[1] &&
+	       h->fw_patch == tg->fw_ver[2];
+}
+
 /*
  * The image is requested at probe without blocking it: the module loads
  * from vendor_boot before /vendor is mounted, so the image usually comes
@@ -991,7 +1003,15 @@ static void tg_fw_loaded(const struct firmware *fw, void *context)
 		dev_err(tg->dev, "%s is not a valid image\n", TG_FW_NAME);
 		release_firmware(fw);
 	} else if (tg->state == TG_RUNNING && !tg->fw_matched) {
-		tg->fw_recheck = true;
+		/*
+		 * The MCU was started before the image arrived. When the
+		 * HELLO it answered already names this image there is
+		 * nothing to update; otherwise power_work restarts it.
+		 */
+		if (tg_hello_matches(tg))
+			tg->fw_matched = true;
+		else
+			tg->fw_recheck = true;
 	}
 	tg->fw_wait = false;
 	mutex_unlock(&tg->lock);
@@ -1095,10 +1115,7 @@ static int tg_hello_locked(struct tg *tg, unsigned int timeout_ms,
 	tg->hello_valid = true;
 	if (h->proto_major != TGP_PROTO_MAJOR)
 		return TG_DET_FOREIGN;
-	if (tg->fw && le32_to_cpu(h->image_crc) == tg->fw_crc &&
-	    le32_to_cpu(h->image_crc_calc) == tg->fw_crc &&
-	    h->fw_major == tg->fw_ver[0] && h->fw_minor == tg->fw_ver[1] &&
-	    h->fw_patch == tg->fw_ver[2])
+	if (tg_hello_matches(tg))
 		return TG_DET_MATCH;
 	return TG_DET_OURS;
 }
