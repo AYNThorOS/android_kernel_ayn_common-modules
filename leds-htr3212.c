@@ -24,6 +24,7 @@
 #include <linux/led-class-multicolor.h>
 #include <linux/soc/qcom/panel_event_notifier.h>
 #include <linux/version.h>
+#include <linux/workqueue.h>
 
 #define HTR3212_SHUTDOWN	0x00
 #define 	HTR3212_SHUTDOWN_OFF		0
@@ -47,13 +48,31 @@
 
 #define HTR3212_NUM_CHANNELS	12
 
+/* How long all LEDs stay dark before the chip's supply is released. */
+#define HTR3212_POWER_OFF_DELAY_MS	1000
+
 #define HTR3212_DRV_NAME "HTR3212"
+
+/*
+ * The HTR3212 register map is that of the IS31FL3236 / SN3236 family with
+ * the 12 outputs at OUT13..OUT24 (SHUTDOWN 0x00, PWM update 0x25, global
+ * control 0x4A, output frequency 0x4B, reset 0x4F). Those parts advance the
+ * register address after each data byte of a write, so an LED's consecutive
+ * PWM registers can be written in one transfer. There is no HTR3212 datasheet
+ * to confirm it: if the stick colours come out wrong, turn this off.
+ */
+static bool burst_write = true;
+module_param(burst_write, bool, 0644);
+MODULE_PARM_DESC(burst_write,
+		 "Write an LED's consecutive registers in one auto-increment I2C transfer");
 
 struct htr3212_status;
 
 struct htr3212_led_group {
 	struct htr3212_status *htr3212;
 	struct led_classdev_mc mcled_cdev;
+	/* The sub-LED channels are consecutive, in subled_info order. */
+	bool consecutive;
 };
 
 struct htr3212_status {
@@ -65,22 +84,28 @@ struct htr3212_status {
 	void *notifier_cookie_sec;
 	struct mutex lock;
 	bool panel_on[2];
+	/* Whether the chip is (to be) in software shutdown. */
 	bool shutdown;
 	/* Whether this driver holds an enable on vdd_reg. */
 	bool vdd_enabled;
+	/* No hardware access: probe not done, system suspend or removal. */
+	bool hw_blocked;
+	/* Channels with a non-zero PWM value. */
+	u16 lit_channels;
+	/* Releases vdd_reg once all LEDs have been dark for a while. */
+	struct delayed_work power_off_work;
 };
 
-static int htr3212_write_reg(struct i2c_client *client, u8 addr, u8 value)
+static int htr3212_write_buf(struct i2c_client *client, u8 *buf, u16 len)
 {
 	int ret = 0;
 	struct i2c_msg msgs;
-	u8 buf[] = {addr, value};
 
 	memset(&msgs, 0, sizeof(struct i2c_msg));
 	msgs.addr = client->addr;
 	msgs.flags = 0;
 	msgs.buf = buf;
-	msgs.len = sizeof(buf);
+	msgs.len = len;
 
 	ret = i2c_transfer(client->adapter, &msgs, 1);
 	if (ret != 1) {
@@ -93,81 +118,94 @@ static int htr3212_write_reg(struct i2c_client *client, u8 addr, u8 value)
 	return 0;
 }
 
-static int htr3212_brightness_set(struct led_classdev *cdev,
-				  enum led_brightness brightness)
+static int htr3212_write_reg(struct i2c_client *client, u8 addr, u8 value)
 {
-	struct led_classdev_mc *mcled_cdev = lcdev_to_mccdev(cdev);
-	struct htr3212_led_group *group =
-		container_of(mcled_cdev, struct htr3212_led_group, mcled_cdev);
-	struct htr3212_status *htr3212 = group->htr3212;
-	struct i2c_client *client = htr3212->client;
-	int i, ret = 0;
+	u8 buf[] = {addr, value};
 
-	mutex_lock(&htr3212->lock);
-	led_mc_calc_color_components(mcled_cdev, brightness);
+	return htr3212_write_buf(client, buf, sizeof(buf));
+}
 
-	/* Powered down: the new values are applied by the next power on. */
-	if (!htr3212->vdd_enabled)
-		goto out;
+static bool htr3212_channels_consecutive(const struct led_classdev_mc *mcled_cdev)
+{
+	unsigned int i;
 
-	for (i = 0; i < mcled_cdev->num_colors; i++) {
-		struct mc_subled *subled_info = &mcled_cdev->subled_info[i];
+	if (mcled_cdev->num_colors < 2)
+		return false;
 
-		ret = htr3212_write_reg(client,
-					HTR3212_PWM(subled_info->channel),
-					subled_info->brightness);
-		if (ret)
-			goto out;
+	for (i = 1; i < mcled_cdev->num_colors; i++) {
+		if (mcled_cdev->subled_info[i].channel !=
+		    mcled_cdev->subled_info[0].channel + i)
+			return false;
 	}
 
-	ret = htr3212_write_reg(client, HTR3212_PWM_UPDATE, 0x00);
-out:
-	mutex_unlock(&htr3212->lock);
+	return true;
+}
 
-	return ret;
-};
-
-static void htr3212_apply_panel_state_locked(struct htr3212_status *htr3212)
+/*
+ * Writes values[i] to register base + channel of each sub-LED of the group:
+ * in one auto-increment burst when the channels are consecutive, else one
+ * register at a time.
+ */
+static int htr3212_write_group_regs(struct htr3212_status *htr3212,
+				    struct htr3212_led_group *group, u8 base,
+				    const u8 *values)
 {
-	bool shutdown = !htr3212->panel_on[0] && !htr3212->panel_on[1];
+	struct led_classdev_mc *mcled_cdev = &group->mcled_cdev;
+	struct mc_subled *subled_info = mcled_cdev->subled_info;
+	u8 buf[1 + HTR3212_NUM_CHANNELS];
+	unsigned int i;
+	int ret;
 
-	if (htr3212->shutdown == shutdown)
-		return;
+	if (group->consecutive && READ_ONCE(burst_write)) {
+		buf[0] = base + subled_info[0].channel;
+		memcpy(&buf[1], values, mcled_cdev->num_colors);
+		return htr3212_write_buf(htr3212->client, buf,
+					 1 + mcled_cdev->num_colors);
+	}
 
-	if (htr3212->vdd_enabled)
-		htr3212_write_reg(htr3212->client, HTR3212_SHUTDOWN,
-				  shutdown ? HTR3212_SHUTDOWN_OFF :
-					     HTR3212_SHUTDOWN_ON);
+	for (i = 0; i < mcled_cdev->num_colors; i++) {
+		ret = htr3212_write_reg(htr3212->client,
+					base + subled_info[i].channel,
+					values[i]);
+		if (ret)
+			return ret;
+	}
 
-	htr3212->shutdown = shutdown;
+	return 0;
+}
+
+static int htr3212_write_group_pwm(struct htr3212_status *htr3212,
+				   struct htr3212_led_group *group)
+{
+	struct led_classdev_mc *mcled_cdev = &group->mcled_cdev;
+	u8 pwm[HTR3212_NUM_CHANNELS];
+	unsigned int i;
+
+	for (i = 0; i < mcled_cdev->num_colors; i++)
+		pwm[i] = mcled_cdev->subled_info[i].brightness;
+
+	return htr3212_write_group_regs(htr3212, group, HTR3212_PWM(0), pwm);
 }
 
 /* Program the chip from its power-on defaults to the current state. */
 static void htr3212_hw_init_locked(struct htr3212_status *htr3212)
 {
 	struct i2c_client *client = htr3212->client;
-	int i, j;
+	u8 ctrl[HTR3212_NUM_CHANNELS];
+	int i;
+
+	memset(ctrl, HTR3212_CTRL_LED_ON | HTR3212_CTRL_CURRENT_MAX,
+	       sizeof(ctrl));
 
 	htr3212_write_reg(client, HTR3212_GLOBAL_CTRL,
 			  HTR3212_GLOBAL_CTRL_ENABLE);
 	htr3212_write_reg(client, HTR3212_OUT_FREQ, HTR3212_OUT_FREQ_22KHZ);
 
 	for (i = 0; i < htr3212->group_count; i++) {
-		struct led_classdev_mc *mcled_cdev =
-			&htr3212->led_groups[i].mcled_cdev;
+		struct htr3212_led_group *group = &htr3212->led_groups[i];
 
-		for (j = 0; j < mcled_cdev->num_colors; j++) {
-			struct mc_subled *subled_info =
-				&mcled_cdev->subled_info[j];
-
-			htr3212_write_reg(client,
-					  HTR3212_CTRL(subled_info->channel),
-					  HTR3212_CTRL_LED_ON |
-					  HTR3212_CTRL_CURRENT_MAX);
-			htr3212_write_reg(client,
-					  HTR3212_PWM(subled_info->channel),
-					  subled_info->brightness);
-		}
+		htr3212_write_group_regs(htr3212, group, HTR3212_CTRL(0), ctrl);
+		htr3212_write_group_pwm(htr3212, group);
 	}
 
 	htr3212_write_reg(client, HTR3212_PWM_UPDATE, 0x00);
@@ -206,6 +244,104 @@ static void htr3212_power_off_locked(struct htr3212_status *htr3212)
 	htr3212->vdd_enabled = false;
 }
 
+/*
+ * Brings the chip to the state its LEDs and panels ask for: running while
+ * an LED is lit and a linked panel is on, in software shutdown otherwise.
+ * Once all of its LEDs are dark the supply is released too, after a grace
+ * period so that patterns and fades passing through dark don't cycle it:
+ * the supply only switches on the all dark <-> some lit transitions.
+ */
+static int htr3212_apply_state_locked(struct htr3212_status *htr3212)
+{
+	bool lit = htr3212->lit_channels != 0;
+	bool shutdown = !lit ||
+			(!htr3212->panel_on[0] && !htr3212->panel_on[1]);
+	int rc = 0;
+
+	if (htr3212->hw_blocked) {
+		htr3212->shutdown = shutdown;
+		return 0;
+	}
+
+	if (lit) {
+		cancel_delayed_work(&htr3212->power_off_work);
+		if (!htr3212->vdd_enabled) {
+			/* Programs the current PWM values and shutdown state. */
+			htr3212->shutdown = shutdown;
+			return htr3212_power_on_locked(htr3212);
+		}
+	}
+
+	if (htr3212->vdd_enabled && htr3212->shutdown != shutdown)
+		rc = htr3212_write_reg(htr3212->client, HTR3212_SHUTDOWN,
+				       shutdown ? HTR3212_SHUTDOWN_OFF :
+						  HTR3212_SHUTDOWN_ON);
+	htr3212->shutdown = shutdown;
+
+	if (!lit && htr3212->vdd_enabled)
+		queue_delayed_work(system_power_efficient_wq,
+				   &htr3212->power_off_work,
+				   msecs_to_jiffies(HTR3212_POWER_OFF_DELAY_MS));
+
+	return rc;
+}
+
+static void htr3212_power_off_work(struct work_struct *work)
+{
+	struct htr3212_status *htr3212 =
+		container_of(to_delayed_work(work), struct htr3212_status,
+			     power_off_work);
+
+	mutex_lock(&htr3212->lock);
+	/* The chip is already in software shutdown. */
+	if (!htr3212->lit_channels)
+		htr3212_power_off_locked(htr3212);
+	mutex_unlock(&htr3212->lock);
+}
+
+static int htr3212_brightness_set(struct led_classdev *cdev,
+				  enum led_brightness brightness)
+{
+	struct led_classdev_mc *mcled_cdev = lcdev_to_mccdev(cdev);
+	struct htr3212_led_group *group =
+		container_of(mcled_cdev, struct htr3212_led_group, mcled_cdev);
+	struct htr3212_status *htr3212 = group->htr3212;
+	unsigned int i;
+	int ret = 0;
+
+	mutex_lock(&htr3212->lock);
+	led_mc_calc_color_components(mcled_cdev, brightness);
+
+	for (i = 0; i < mcled_cdev->num_colors; i++) {
+		struct mc_subled *subled_info = &mcled_cdev->subled_info[i];
+
+		if (subled_info->brightness)
+			htr3212->lit_channels |= BIT(subled_info->channel);
+		else
+			htr3212->lit_channels &= ~BIT(subled_info->channel);
+	}
+
+	/*
+	 * Powered down: the new values are applied by the next power on.
+	 * Zeros are written too, as the chip can leave software shutdown
+	 * again before its supply goes.
+	 */
+	if (htr3212->vdd_enabled) {
+		ret = htr3212_write_group_pwm(htr3212, group);
+		if (!ret)
+			ret = htr3212_write_reg(htr3212->client,
+						HTR3212_PWM_UPDATE, 0x00);
+		if (ret)
+			goto out;
+	}
+
+	ret = htr3212_apply_state_locked(htr3212);
+out:
+	mutex_unlock(&htr3212->lock);
+
+	return ret;
+}
+
 static void htr3212_panel_event_notifier_callback(
 	enum panel_event_notifier_tag tag,
 	struct panel_event_notification *notification, void *data)
@@ -235,11 +371,11 @@ static void htr3212_panel_event_notifier_callback(
 	case DRM_PANEL_EVENT_BLANK:
 	case DRM_PANEL_EVENT_BLANK_LP:
 		htr3212->panel_on[panel_idx] = false;
-		htr3212_apply_panel_state_locked(htr3212);
+		htr3212_apply_state_locked(htr3212);
 		break;
 	case DRM_PANEL_EVENT_UNBLANK:
 		htr3212->panel_on[panel_idx] = true;
-		htr3212_apply_panel_state_locked(htr3212);
+		htr3212_apply_state_locked(htr3212);
 		break;
 	default:
 		dev_dbg(&htr3212->client->dev, "Ignore panel event: %d\n", notification->notif_type);
@@ -387,8 +523,12 @@ static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *
 
 	htr3212->client = client;
 	mutex_init(&htr3212->lock);
+	INIT_DELAYED_WORK(&htr3212->power_off_work, htr3212_power_off_work);
 	htr3212->panel_on[0] = true;
 	htr3212->panel_on[1] = false;
+	/* Until the LEDs are registered; all of them start dark. */
+	htr3212->hw_blocked = true;
+	htr3212->shutdown = true;
 
 	htr3212->vdd_reg = devm_regulator_get(&client->dev, "vdd");
 	if (IS_ERR(htr3212->vdd_reg)) {
@@ -423,6 +563,13 @@ static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *
 
 		fwnode_for_each_child_node (child, led_node)
 			++led_count;
+
+		if (led_count > HTR3212_NUM_CHANNELS) {
+			dev_err(&client->dev, "Too many LEDs in a group: %d\n",
+				led_count);
+			rc = -EINVAL;
+			goto child_out;
+		}
 
 		mcled_cdev->num_colors = led_count;
 		mcled_cdev->subled_info =
@@ -460,6 +607,7 @@ static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *
 			++led_idx;
 		};
 
+		group->consecutive = htr3212_channels_consecutive(mcled_cdev);
 		mcled_cdev->led_cdev.brightness_set_blocking =
 			htr3212_brightness_set;
 		init_data.fwnode = child;
@@ -473,8 +621,10 @@ static int htr3212_probe(struct i2c_client *client, const struct i2c_device_id *
 		++group_idx;
 	};
 
+	/* Powers the chip up only if an LED was lit meanwhile. */
 	mutex_lock(&htr3212->lock);
-	rc = htr3212_power_on_locked(htr3212);
+	htr3212->hw_blocked = false;
+	rc = htr3212_apply_state_locked(htr3212);
 	mutex_unlock(&htr3212->lock);
 	if (rc)
 		goto err_unregister;
@@ -501,11 +651,14 @@ static int htr3212_remove(struct i2c_client *client)
 	htr3212_unregister_panel_notifiers(htr3212);
 
 	mutex_lock(&htr3212->lock);
+	/* The LEDs are unregistered after this: leave the hardware alone. */
+	htr3212->hw_blocked = true;
 	if (htr3212->vdd_enabled)
 		htr3212_write_reg(htr3212->client, HTR3212_SHUTDOWN,
 				  HTR3212_SHUTDOWN_OFF);
 	htr3212_power_off_locked(htr3212);
 	mutex_unlock(&htr3212->lock);
+	cancel_delayed_work_sync(&htr3212->power_off_work);
 
 #if (KERNEL_VERSION(6, 3, 0) > LINUX_VERSION_CODE)
 	return 0;
@@ -517,8 +670,11 @@ static int __maybe_unused htr3212_suspend(struct device *dev)
 	struct htr3212_status *htr3212 = dev_get_drvdata(dev);
 
 	mutex_lock(&htr3212->lock);
+	/* LED updates meanwhile are applied on resume. */
+	htr3212->hw_blocked = true;
 	htr3212_power_off_locked(htr3212);
 	mutex_unlock(&htr3212->lock);
+	cancel_delayed_work_sync(&htr3212->power_off_work);
 
 	return 0;
 }
@@ -528,8 +684,10 @@ static int __maybe_unused htr3212_resume(struct device *dev)
 	struct htr3212_status *htr3212 = dev_get_drvdata(dev);
 	int rc;
 
+	/* Powers the chip up only if an LED is lit. */
 	mutex_lock(&htr3212->lock);
-	rc = htr3212_power_on_locked(htr3212);
+	htr3212->hw_blocked = false;
+	rc = htr3212_apply_state_locked(htr3212);
 	mutex_unlock(&htr3212->lock);
 
 	return rc;
