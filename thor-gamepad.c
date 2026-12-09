@@ -744,7 +744,12 @@ static int tg_cmd_tries(struct tg *tg, u8 type, const void *req, size_t req_len,
 		spin_lock_irqsave(&tg->rx_lock, flags);
 		if (tg->pend.active) {
 			tg->pend.active = false;
-			if (ret == -ETIMEDOUT)
+			/*
+			 * Only a running MCU should answer every command:
+			 * while it starts, detection polls it with short
+			 * HELLOs that the booting MCU is expected to miss.
+			 */
+			if (ret == -ETIMEDOUT && tg->state == TG_RUNNING)
 				tg->stats.cmd_timeouts++;
 		} else if (ret == -ETIMEDOUT) {
 			/* Answered between the timeout and taking the lock. */
