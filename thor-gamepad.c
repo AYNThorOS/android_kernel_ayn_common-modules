@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * AYN Thor gamepad: GD32E230 MCU on a UART, running the ThorOS firmware
- * (hardware/ayn/firmware/moorechip-mcu). The driver and the firmware are a
+ * (github.com/AYNThorOS/thor-gamepad-mcu). The driver and the firmware are a
  * matched pair: at every power-on the driver checks the running image
  * against the bundled one and reflashes it through the stock bootloader if
  * they differ (stock firmware, another build, or the bootloader itself).
  *
- * Protocol: hardware/ayn/firmware/moorechip-mcu/docs/PROTOCOL.md (TGP v1).
+ * Protocol: docs/PROTOCOL.md of that repository (TGP v1).
  * The MCU does acquisition, calibration, filtering and report scheduling;
  * this driver forwards reports to the input core, keeps the configuration
  * (pushed at every power-on), maps MCU timestamps to host time, and owns
