@@ -32,6 +32,7 @@
 #include <linux/slab.h>
 #include <linux/soc/qcom/panel_event_notifier.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 #include <asm/unaligned.h>
 #include <drm/drm_panel.h>
@@ -218,6 +219,12 @@ static const u8 leg_magic[4] = { 0xA5, 0xD3, 0x5A, 0x3D };
 static unsigned int baud = 1000000;
 module_param(baud, uint, 0444);
 MODULE_PARM_DESC(baud, "Link rate after the handshake (115200 disables the switch)");
+
+static unsigned int rumble = 100;
+module_param(rumble, uint, 0644);
+MODULE_PARM_DESC(rumble, "Rumble strength, percent of the LRA's full amplitude (0 turns rumble off)");
+
+static void tg_rumble_refresh(void);
 
 enum tg_state {
 	TG_OFF,
@@ -2077,8 +2084,36 @@ static ssize_t tg_param_store(struct device *dev, struct device_attribute *attr,
 	return ret ? ret : count;
 }
 
+/*
+ * config/rumble_strength: the "rumble" module parameter, next to the MCU
+ * tunables so the handheld HAL stores and restores it like them.
+ */
+static ssize_t rumble_strength_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", min(READ_ONCE(rumble), 100U));
+}
+
+static ssize_t rumble_strength_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	unsigned int v;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &v);
+	if (ret)
+		return ret;
+	if (v > 100)
+		return -ERANGE;
+	WRITE_ONCE(rumble, v);
+	tg_rumble_refresh();
+	return count;
+}
+static DEVICE_ATTR_RW(rumble_strength);
+
 static struct tg_param_attr tg_param_attrs[TG_NUM_TUNABLES];
-static struct attribute *tg_config_attrs[TG_NUM_TUNABLES + 1];
+static struct attribute *tg_config_attrs[TG_NUM_TUNABLES + 2];
 
 static const struct attribute_group tg_config_group = {
 	.name = "config",
@@ -2106,7 +2141,222 @@ static void tg_init_param_attrs(void)
 		a->idx = i;
 		tg_config_attrs[i] = &a->attr.attr;
 	}
+	tg_config_attrs[TG_NUM_TUNABLES] = &dev_attr_rumble_strength.attr;
 }
+
+/* ---- Rumble ------------------------------------------------------------------
+ *
+ * The Thor has no motor in the controls: its one actuator is the SoC's LRA,
+ * driven by qcom-hv-haptics, which the vibrator HAL also uses. The gamepad
+ * offers FF_RUMBLE (ff-memless times the effects) so Android's InputDevice
+ * vibrators and evdev clients can rumble it. The combined magnitude (see
+ * tg_rumble_play) is played on the LRA as a constant effect through its own
+ * force-feedback interface, and kept playing as described below. There is one
+ * LRA and one gamepad, so the state is module-wide.
+ */
+/*
+ * The LRA is shared with the vibrator HAL, whose every effect, stop or gain
+ * change takes the single play state over and stops or rescales a rumble.
+ * While a rumble is wanted it is therefore uploaded and played again every
+ * TG_RUMBLE_REFRESH_MS (loading a constant effect only rewrites its registers
+ * and doesn't interrupt it). The LRA also stops a constant effect by itself
+ * after its replay length, a timer that only an erase restarts, so a long
+ * rumble is erased and started afresh every TG_RUMBLE_RESTART_MS.
+ */
+#define TG_RUMBLE_MAX_MS	60000
+#define TG_RUMBLE_RESTART_MS	50000
+#define TG_RUMBLE_REFRESH_MS	250
+
+/* Owner token of our effect slot on the LRA (compared, never dereferenced). */
+static u8 tg_rumble_token;
+#define TG_RUMBLE_OWNER		((struct file *)&tg_rumble_token)
+
+static void tg_rumble_work(struct work_struct *work);
+
+static struct {
+	struct mutex lock;		/* the fields below but want */
+	struct input_handle *lra;	/* qcom-hv-haptics, while it exists */
+	int effect;			/* our effect slot on it, or -1 */
+	unsigned long started;		/* jiffies of the upload after an erase */
+	bool suspended;			/* no rumble until resume */
+	u16 want;			/* magnitude asked for, 0..0xffff */
+	struct delayed_work work;
+} tg_rumble = {
+	.lock = __MUTEX_INITIALIZER(tg_rumble.lock),
+	.effect = -1,
+	.work = __DELAYED_WORK_INITIALIZER(tg_rumble.work, tg_rumble_work, 0),
+};
+
+static void tg_rumble_stop_locked(void)
+{
+	if (tg_rumble.lra && tg_rumble.effect >= 0)
+		input_ff_erase(tg_rumble.lra->dev, tg_rumble.effect, TG_RUMBLE_OWNER);
+	tg_rumble.effect = -1;
+}
+
+static void tg_rumble_work(struct work_struct *work)
+{
+	struct ff_effect effect = {
+		.type = FF_CONSTANT,
+		.replay.length = TG_RUMBLE_MAX_MS,
+	};
+	u32 strength;
+	u16 level;
+	int ret;
+
+	mutex_lock(&tg_rumble.lock);
+	/* Read under the lock so a stop that took it first is seen. */
+	strength = min(READ_ONCE(rumble), 100U);
+	/* FF_CONSTANT levels are 0..0x7fff. */
+	level = (u32)READ_ONCE(tg_rumble.want) * strength / 100 / 2;
+	if (!tg_rumble.lra || tg_rumble.suspended)
+		goto out;
+	if (!level) {
+		tg_rumble_stop_locked();
+		goto out;
+	}
+	if (tg_rumble.effect >= 0 &&
+	    time_after(jiffies, tg_rumble.started + msecs_to_jiffies(TG_RUMBLE_RESTART_MS)))
+		tg_rumble_stop_locked();
+	effect.id = tg_rumble.effect;
+	effect.u.constant.level = level;
+	ret = input_ff_upload(tg_rumble.lra->dev, &effect, TG_RUMBLE_OWNER);
+	if (ret) {
+		/* E.g. -EBUSY while the LRA calibrates: the refresh retries. */
+		pr_warn_ratelimited("thor-gamepad: rumble upload failed: %d\n", ret);
+	} else {
+		if (tg_rumble.effect < 0)
+			tg_rumble.started = jiffies;
+		tg_rumble.effect = effect.id;
+		input_inject_event(tg_rumble.lra, EV_FF, effect.id, 1);
+	}
+	/* Doesn't delay an immediate run that a new request queued meanwhile. */
+	queue_delayed_work(system_wq, &tg_rumble.work, msecs_to_jiffies(TG_RUMBLE_REFRESH_MS));
+out:
+	mutex_unlock(&tg_rumble.lock);
+}
+
+/* Plays the current request now. */
+static void tg_rumble_refresh(void)
+{
+	mod_delayed_work(system_wq, &tg_rumble.work, 0);
+}
+
+/*
+ * ff-memless, atomic context. On a controller the weak motor is the light,
+ * high-frequency one: it counts for half here, so weak-only rumble feels
+ * lighter on the single LRA.
+ */
+static int tg_rumble_play(struct input_dev *input, void *data, struct ff_effect *effect)
+{
+	WRITE_ONCE(tg_rumble.want, max(effect->u.rumble.strong_magnitude,
+				       (u16)(effect->u.rumble.weak_magnitude / 2)));
+	tg_rumble_refresh();
+	return 0;
+}
+
+/* Stops the rumble; with @suspend, keeps it stopped until tg_rumble_resume(). */
+static void tg_rumble_stop(bool suspend)
+{
+	mutex_lock(&tg_rumble.lock);
+	tg_rumble.suspended = suspend;
+	WRITE_ONCE(tg_rumble.want, 0);
+	tg_rumble_stop_locked();
+	mutex_unlock(&tg_rumble.lock);
+	cancel_delayed_work_sync(&tg_rumble.work);
+}
+
+static void tg_rumble_resume(void)
+{
+	mutex_lock(&tg_rumble.lock);
+	tg_rumble.suspended = false;
+	mutex_unlock(&tg_rumble.lock);
+}
+
+/*
+ * Rumble stops before any device suspends: the LRA may suspend before the
+ * gamepad, and the refresh must not start it again in between.
+ */
+static int tg_rumble_pm_notify(struct notifier_block *nb, unsigned long action,
+			       void *data)
+{
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+		tg_rumble_stop(true);
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		tg_rumble_resume();
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block tg_rumble_pm_nb = {
+	.notifier_call = tg_rumble_pm_notify,
+};
+
+static int tg_lra_connect(struct input_handler *handler, struct input_dev *dev,
+			  const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	int ret;
+
+	if (strcmp(dev->name, "qcom-hv-haptics"))
+		return -ENODEV;
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "thor-gamepad-rumble";
+	ret = input_register_handle(handle);
+	if (ret) {
+		kfree(handle);
+		return ret;
+	}
+	mutex_lock(&tg_rumble.lock);
+	if (tg_rumble.lra) {
+		mutex_unlock(&tg_rumble.lock);
+		input_unregister_handle(handle);
+		kfree(handle);
+		return -EBUSY;
+	}
+	tg_rumble.lra = handle;
+	mutex_unlock(&tg_rumble.lock);
+	tg_rumble_refresh();
+	return 0;
+}
+
+static void tg_lra_disconnect(struct input_handle *handle)
+{
+	mutex_lock(&tg_rumble.lock);
+	if (tg_rumble.lra == handle) {
+		tg_rumble_stop_locked();
+		tg_rumble.lra = NULL;
+	}
+	mutex_unlock(&tg_rumble.lock);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+static const struct input_device_id tg_lra_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_FFBIT,
+		.evbit = { [BIT_WORD(EV_FF)] = BIT_MASK(EV_FF) },
+		.ffbit = { [BIT_WORD(FF_CONSTANT)] = BIT_MASK(FF_CONSTANT) },
+	},
+	{ }
+};
+
+static struct input_handler tg_lra_handler = {
+	.name = "thor-gamepad-rumble",
+	.connect = tg_lra_connect,
+	.disconnect = tg_lra_disconnect,
+	.id_table = tg_lra_ids,
+};
 
 static int tg_input_init(struct tg *tg)
 {
@@ -2117,6 +2367,7 @@ static int tg_input_init(struct tg *tg)
 	};
 	struct input_dev *input;
 	unsigned int i;
+	int ret;
 
 	input = devm_input_allocate_device(tg->dev);
 	if (!input)
@@ -2143,6 +2394,10 @@ static int tg_input_init(struct tg *tg)
 	input_set_abs_params(input, ABS_RY, -32767, 32767, 0, 0);
 	input_set_abs_params(input, ABS_Z, 0, 32767, 0, 0);
 	input_set_abs_params(input, ABS_RZ, 0, 32767, 0, 0);
+	input_set_capability(input, EV_FF, FF_RUMBLE);
+	ret = input_ff_create_memless(input, NULL, tg_rumble_play);
+	if (ret)
+		return ret;
 	tg->input = input;
 	return input_register_device(input);
 }
@@ -2267,6 +2522,7 @@ static void tg_remove(struct serdev_device *serdev)
 	mutex_lock(&tg->lock);
 	tg_power_off_locked(tg);
 	mutex_unlock(&tg->lock);
+	tg_rumble_stop(false);
 	release_firmware(tg->fw);
 }
 
@@ -2294,9 +2550,23 @@ static int __init tg_init(void)
 	tg_class = class_create(THIS_MODULE, "thor-gamepad");
 	if (IS_ERR(tg_class))
 		return PTR_ERR(tg_class);
+	ret = input_register_handler(&tg_lra_handler);
+	if (ret)
+		goto err_class;
+	ret = register_pm_notifier(&tg_rumble_pm_nb);
+	if (ret)
+		goto err_handler;
 	ret = serdev_device_driver_register(&tg_driver);
 	if (ret)
-		class_destroy(tg_class);
+		goto err_pm;
+	return 0;
+
+err_pm:
+	unregister_pm_notifier(&tg_rumble_pm_nb);
+err_handler:
+	input_unregister_handler(&tg_lra_handler);
+err_class:
+	class_destroy(tg_class);
 	return ret;
 }
 module_init(tg_init);
@@ -2304,6 +2574,9 @@ module_init(tg_init);
 static void __exit tg_exit(void)
 {
 	serdev_device_driver_unregister(&tg_driver);
+	unregister_pm_notifier(&tg_rumble_pm_nb);
+	input_unregister_handler(&tg_lra_handler);
+	cancel_delayed_work_sync(&tg_rumble.work);
 	class_destroy(tg_class);
 }
 module_exit(tg_exit);
