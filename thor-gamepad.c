@@ -2526,6 +2526,30 @@ static void tg_remove(struct serdev_device *serdev)
 	release_firmware(tg->fw);
 }
 
+/*
+ * Reboot and power off: leave the MCU unpowered and in reset, so whatever
+ * boots next (stock Android included) finds it starting from scratch at
+ * 115200 baud rather than streaming at our faster link rate.
+ */
+static void tg_shutdown(struct device *dev)
+{
+	struct tg *tg = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	if (!tg)
+		return;
+	spin_lock_irqsave(&tg->power_lock, flags);
+	tg->stopping = true;
+	spin_unlock_irqrestore(&tg->power_lock, flags);
+	cancel_work_sync(&tg->power_work);
+	cancel_delayed_work_sync(&tg->live_work);
+
+	mutex_lock(&tg->lock);
+	tg_power_off_locked(tg);
+	mutex_unlock(&tg->lock);
+	tg_rumble_stop(false);
+}
+
 static const struct of_device_id tg_of_match[] = {
 	{ .compatible = "ayn,thor-gamepad" },
 	{ }
@@ -2539,6 +2563,7 @@ static struct serdev_device_driver tg_driver = {
 		.name = "thor-gamepad",
 		.of_match_table = tg_of_match,
 		.pm = &tg_pm_ops,
+		.shutdown = tg_shutdown,
 	},
 };
 
