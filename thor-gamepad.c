@@ -2374,10 +2374,14 @@ static int tg_input_init(struct tg *tg)
 		return -ENOMEM;
 	/*
 	 * The stock driver's identity: Android applies hardware/ayn's
-	 * Vendor_045e_Product_028e_Version_1234 key layout and idc to it.
+	 * Vendor_045e_Product_028e_Version_1234 key layout and idc to it, and
+	 * the uniq keeps its input descriptor, which userspace uses to tie the
+	 * controller to a screen. Without it the descriptor would also clash
+	 * with any USB Xbox 360 pad.
 	 */
 	input->name = "Xbox Wireless Controller";
 	input->phys = "thor-gamepad/input0";
+	input->uniq = "moorechip";
 	input->id.bustype = BUS_VIRTUAL;
 	input->id.vendor = 0x045e;
 	input->id.product = 0x028e;
