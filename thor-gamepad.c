@@ -90,7 +90,7 @@ enum {
 	TG_IN_X, TG_IN_Y, TG_IN_A, TG_IN_B,
 	TG_IN_L1, TG_IN_R1, TG_IN_SELECT, TG_IN_START,
 	TG_IN_L3, TG_IN_R3, TG_IN_HOME, TG_IN_BACK,
-	TG_IN_L2, TG_IN_R2,
+	TG_IN_L2, TG_IN_R2, TG_IN_LSTICK, TG_IN_RSTICK,
 };
 
 #define TGP_INPUT_MASK_ALL	0xFFFFF
@@ -348,6 +348,9 @@ struct tg {
 	bool layout_xbox;
 	enum tg_trigger_mode trigger_mode;
 
+	/* Touch mapper input device (see tg_input_init); never NULL after probe. */
+	struct input_dev *mapper;
+
 	/* Power policy. */
 	spinlock_t power_lock;
 	bool stopping;
@@ -367,6 +370,13 @@ struct tg {
 	struct tgp_health health;
 	bool health_valid;
 	struct tg_stats stats;
+	/*
+	 * Inputs hidden from the gamepad and mirrored on the mapper device
+	 * (TG_IN_* bits), and the last input report, which is sent again
+	 * when the mask changes.
+	 */
+	u32 map_mask;
+	struct tgp_input last_in;
 
 	struct {
 		bool active;
@@ -471,17 +481,22 @@ static ktime_t tg_map_time(struct tg *tg, u32 ts_us, ktime_t rx)
 	return ns_to_ktime(min(t, now));
 }
 
-static void tg_report_input(struct tg *tg, const struct tgp_input *in,
-			    ktime_t rx)
+/*
+ * Reports one input state to the device. The inputs in hide (TG_IN_* bits)
+ * read released, centred or 0. The mapper device uses the xbox codes whatever
+ * the layout, so that its reader can tell the buttons apart without it.
+ */
+static void tg_emit(struct tg *tg, struct input_dev *input,
+		    const struct tgp_input *in, u32 hide, bool xbox, ktime_t ts)
 {
-	struct input_dev *input = tg->input;
-	u32 b = le32_to_cpu(in->buttons);
-	bool xbox = READ_ONCE(tg->layout_xbox);
+	u32 b = le32_to_cpu(in->buttons) & ~hide;
 	enum tg_trigger_mode mode = READ_ONCE(tg->trigger_mode);
 	int lt = le16_to_cpu(in->lt), rt = le16_to_cpu(in->rt);
+	bool lstick = !(hide & BIT(TG_IN_LSTICK));
+	bool rstick = !(hide & BIT(TG_IN_RSTICK));
 
 #define BTN_ON(bit) (!!(b & BIT(bit)))
-	input_set_timestamp(input, tg_map_time(tg, le32_to_cpu(in->timestamp_us), rx));
+	input_set_timestamp(input, ts);
 
 	input_report_abs(input, ABS_HAT0X, BTN_ON(TG_IN_RIGHT) - BTN_ON(TG_IN_LEFT));
 	input_report_abs(input, ABS_HAT0Y, BTN_ON(TG_IN_DOWN) - BTN_ON(TG_IN_UP));
@@ -498,6 +513,10 @@ static void tg_report_input(struct tg *tg, const struct tgp_input *in,
 	input_report_key(input, KEY_HOME, BTN_ON(TG_IN_HOME));
 	input_report_key(input, KEY_BACK, BTN_ON(TG_IN_BACK));
 
+	if (hide & BIT(TG_IN_L2))
+		lt = 0;
+	if (hide & BIT(TG_IN_R2))
+		rt = 0;
 	switch (mode) {
 	case TG_TRIGGER_ANALOG:
 		input_report_key(input, BTN_TL2, 0);
@@ -515,12 +534,24 @@ static void tg_report_input(struct tg *tg, const struct tgp_input *in,
 	input_report_abs(input, ABS_Z, lt);
 	input_report_abs(input, ABS_RZ, rt);
 
-	input_report_abs(input, ABS_X, (s16)le16_to_cpu(in->lx));
-	input_report_abs(input, ABS_Y, (s16)le16_to_cpu(in->ly));
-	input_report_abs(input, ABS_RX, (s16)le16_to_cpu(in->rx));
-	input_report_abs(input, ABS_RY, (s16)le16_to_cpu(in->ry));
+	input_report_abs(input, ABS_X, lstick ? (s16)le16_to_cpu(in->lx) : 0);
+	input_report_abs(input, ABS_Y, lstick ? (s16)le16_to_cpu(in->ly) : 0);
+	input_report_abs(input, ABS_RX, rstick ? (s16)le16_to_cpu(in->rx) : 0);
+	input_report_abs(input, ABS_RY, rstick ? (s16)le16_to_cpu(in->ry) : 0);
 	input_sync(input);
 #undef BTN_ON
+}
+
+/* Under rx_lock. */
+static void tg_report_input(struct tg *tg, const struct tgp_input *in,
+			    ktime_t rx)
+{
+	ktime_t ts = tg_map_time(tg, le32_to_cpu(in->timestamp_us), rx);
+
+	memcpy(&tg->last_in, in, sizeof(tg->last_in));
+	tg_emit(tg, tg->input, in, tg->map_mask, READ_ONCE(tg->layout_xbox), ts);
+	if (tg->map_mask)
+		tg_emit(tg, tg->mapper, in, 0, true, ts);
 }
 
 /* Everything released / centred, e.g. when the MCU goes away. */
@@ -1971,6 +2002,52 @@ static ssize_t disable_mask_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(disable_mask);
 
+static ssize_t map_mask_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct tg *tg = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "0x%05x\n", READ_ONCE(tg->map_mask));
+}
+
+/*
+ * The inputs in the mask are hidden from the gamepad and reported on the
+ * mapper device instead. The last report is sent again at once with the new
+ * mask, so no input stays down on either device: newly hidden inputs read
+ * released on the gamepad, inputs given back resume, and the mapper device
+ * reads released and centred once the mask is 0.
+ */
+static ssize_t map_mask_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	static const struct tgp_input zero = { 0 };
+	struct tg *tg = dev_get_drvdata(dev);
+	unsigned long flags;
+	ktime_t now;
+	u32 mask;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &mask);
+	if (ret)
+		return ret;
+	if (mask & ~TGP_INPUT_MASK_ALL)
+		return -EINVAL;
+
+	spin_lock_irqsave(&tg->rx_lock, flags);
+	if (mask != tg->map_mask) {
+		now = ktime_get();
+		tg_emit(tg, tg->input, &tg->last_in, mask,
+			READ_ONCE(tg->layout_xbox), now);
+		tg_emit(tg, tg->mapper, mask ? &tg->last_in : &zero, 0, true, now);
+		WRITE_ONCE(tg->map_mask, mask);
+		/* As in tg_release_all: later reports aren't stamped before now. */
+		tg->ts_valid = false;
+	}
+	spin_unlock_irqrestore(&tg->rx_lock, flags);
+	return count;
+}
+static DEVICE_ATTR_RW(map_mask);
+
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 			  char *buf)
 {
@@ -2032,6 +2109,7 @@ static struct attribute *tg_attrs[] = {
 	&dev_attr_trigger_threshold.attr,
 	&dev_attr_layout.attr,
 	&dev_attr_disable_mask.attr,
+	&dev_attr_map_mask.attr,
 	&dev_attr_stats.attr,
 	NULL,
 };
@@ -2358,15 +2436,53 @@ static struct input_handler tg_lra_handler = {
 	.id_table = tg_lra_ids,
 };
 
+static const unsigned int tg_keys[] = {
+	BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR,
+	BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START, BTN_THUMBL, BTN_THUMBR,
+	KEY_HOME, KEY_BACK,
+};
+
+/* The events of the gamepad and of the mapper device. */
+static void tg_input_caps(struct input_dev *input)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(tg_keys); i++)
+		input_set_capability(input, EV_KEY, tg_keys[i]);
+	input_set_abs_params(input, ABS_HAT0X, -1, 1, 0, 0);
+	input_set_abs_params(input, ABS_HAT0Y, -1, 1, 0, 0);
+	/* Calibrated, deadzoned and filtered on the MCU: no fuzz, no flat. */
+	input_set_abs_params(input, ABS_X, -32767, 32767, 0, 0);
+	input_set_abs_params(input, ABS_Y, -32767, 32767, 0, 0);
+	input_set_abs_params(input, ABS_RX, -32767, 32767, 0, 0);
+	input_set_abs_params(input, ABS_RY, -32767, 32767, 0, 0);
+	input_set_abs_params(input, ABS_Z, 0, 32767, 0, 0);
+	input_set_abs_params(input, ABS_RZ, 0, 32767, 0, 0);
+}
+
+/*
+ * The touch mapper's source: the inputs in map_mask, read by the handheld
+ * HAL, which turns them into touches. Android ignores this device
+ * (excluded-input-devices.xml). It always uses the xbox codes.
+ */
+static int tg_mapper_init(struct tg *tg)
+{
+	struct input_dev *input;
+
+	input = devm_input_allocate_device(tg->dev);
+	if (!input)
+		return -ENOMEM;
+	input->name = "thor-gamepad-mapper";
+	input->phys = "thor-gamepad/input1";
+	input->id.bustype = BUS_VIRTUAL;
+	tg_input_caps(input);
+	tg->mapper = input;
+	return input_register_device(input);
+}
+
 static int tg_input_init(struct tg *tg)
 {
-	static const unsigned int keys[] = {
-		BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR,
-		BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START, BTN_THUMBL, BTN_THUMBR,
-		KEY_HOME, KEY_BACK,
-	};
 	struct input_dev *input;
-	unsigned int i;
 	int ret;
 
 	input = devm_input_allocate_device(tg->dev);
@@ -2387,23 +2503,16 @@ static int tg_input_init(struct tg *tg)
 	input->id.product = 0x028e;
 	input->id.version = 0x1234;
 
-	for (i = 0; i < ARRAY_SIZE(keys); i++)
-		input_set_capability(input, EV_KEY, keys[i]);
-	input_set_abs_params(input, ABS_HAT0X, -1, 1, 0, 0);
-	input_set_abs_params(input, ABS_HAT0Y, -1, 1, 0, 0);
-	/* Calibrated, deadzoned and filtered on the MCU: no fuzz, no flat. */
-	input_set_abs_params(input, ABS_X, -32767, 32767, 0, 0);
-	input_set_abs_params(input, ABS_Y, -32767, 32767, 0, 0);
-	input_set_abs_params(input, ABS_RX, -32767, 32767, 0, 0);
-	input_set_abs_params(input, ABS_RY, -32767, 32767, 0, 0);
-	input_set_abs_params(input, ABS_Z, 0, 32767, 0, 0);
-	input_set_abs_params(input, ABS_RZ, 0, 32767, 0, 0);
+	tg_input_caps(input);
 	input_set_capability(input, EV_FF, FF_RUMBLE);
 	ret = input_ff_create_memless(input, NULL, tg_rumble_play);
 	if (ret)
 		return ret;
 	tg->input = input;
-	return input_register_device(input);
+	ret = input_register_device(input);
+	if (ret)
+		return ret;
+	return tg_mapper_init(tg);
 }
 
 static void tg_destroy_cdev(void *data)
