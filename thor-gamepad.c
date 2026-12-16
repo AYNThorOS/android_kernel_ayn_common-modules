@@ -19,10 +19,12 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/firmware.h>
+#include <linux/fs.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -33,6 +35,7 @@
 #include <linux/soc/qcom/panel_event_notifier.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
+#include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <asm/unaligned.h>
 #include <drm/drm_panel.h>
@@ -377,6 +380,15 @@ struct tg {
 	 */
 	u32 map_mask;
 	struct tgp_input last_in;
+	/* The newest report timestamp; later reports are not stamped before it. */
+	ktime_t last_ts;
+	/*
+	 * Stick offsets added to the gamepad's ABS_X, ABS_Y, ABS_RX and ABS_RY,
+	 * written through /dev/thor-gamepad-offset (gyro aiming). Only taken
+	 * while the MCU runs (offset_live); zero otherwise.
+	 */
+	s16 offset[4];
+	bool offset_live;
 
 	struct {
 		bool active;
@@ -481,19 +493,28 @@ static ktime_t tg_map_time(struct tg *tg, u32 ts_us, ktime_t rx)
 	return ns_to_ktime(min(t, now));
 }
 
+/* A stick axis plus an offset, clamped to the axis range. */
+static int tg_axis(__le16 value, s16 offset)
+{
+	return clamp((int)(s16)le16_to_cpu(value) + offset, -32767, 32767);
+}
+
 /*
  * Reports one input state to the device. The inputs in hide (TG_IN_* bits)
  * read released, centred or 0. The mapper device uses the xbox codes whatever
- * the layout, so that its reader can tell the buttons apart without it.
+ * the layout, so that its reader can tell the buttons apart without it. The
+ * stick offsets apply to the gamepad only, and not to a hidden stick.
  */
 static void tg_emit(struct tg *tg, struct input_dev *input,
 		    const struct tgp_input *in, u32 hide, bool xbox, ktime_t ts)
 {
+	static const s16 no_offset[4];
 	u32 b = le32_to_cpu(in->buttons) & ~hide;
 	enum tg_trigger_mode mode = READ_ONCE(tg->trigger_mode);
 	int lt = le16_to_cpu(in->lt), rt = le16_to_cpu(in->rt);
 	bool lstick = !(hide & BIT(TG_IN_LSTICK));
 	bool rstick = !(hide & BIT(TG_IN_RSTICK));
+	const s16 *off = input == tg->input ? tg->offset : no_offset;
 
 #define BTN_ON(bit) (!!(b & BIT(bit)))
 	input_set_timestamp(input, ts);
@@ -534,10 +555,10 @@ static void tg_emit(struct tg *tg, struct input_dev *input,
 	input_report_abs(input, ABS_Z, lt);
 	input_report_abs(input, ABS_RZ, rt);
 
-	input_report_abs(input, ABS_X, lstick ? (s16)le16_to_cpu(in->lx) : 0);
-	input_report_abs(input, ABS_Y, lstick ? (s16)le16_to_cpu(in->ly) : 0);
-	input_report_abs(input, ABS_RX, rstick ? (s16)le16_to_cpu(in->rx) : 0);
-	input_report_abs(input, ABS_RY, rstick ? (s16)le16_to_cpu(in->ry) : 0);
+	input_report_abs(input, ABS_X, lstick ? tg_axis(in->lx, off[0]) : 0);
+	input_report_abs(input, ABS_Y, lstick ? tg_axis(in->ly, off[1]) : 0);
+	input_report_abs(input, ABS_RX, rstick ? tg_axis(in->rx, off[2]) : 0);
+	input_report_abs(input, ABS_RY, rstick ? tg_axis(in->ry, off[3]) : 0);
 	input_sync(input);
 #undef BTN_ON
 }
@@ -548,6 +569,10 @@ static void tg_report_input(struct tg *tg, const struct tgp_input *in,
 {
 	ktime_t ts = tg_map_time(tg, le32_to_cpu(in->timestamp_us), rx);
 
+	/* A resend (tg_resend_locked) may have used a later time. */
+	if (ktime_before(ts, tg->last_ts))
+		ts = tg->last_ts;
+	tg->last_ts = ts;
 	memcpy(&tg->last_in, in, sizeof(tg->last_in));
 	tg_emit(tg, tg->input, in, tg->map_mask, READ_ONCE(tg->layout_xbox), ts);
 	if (tg->map_mask)
@@ -565,6 +590,18 @@ static void tg_release_all(struct tg *tg)
 	tg_report_input(tg, &zero, ktime_get());
 	tg->ts_valid = false;
 	spin_unlock_irqrestore(&tg->rx_lock, flags);
+}
+
+/* Under rx_lock: the last report again, now, e.g. with new stick offsets. */
+static void tg_resend_locked(struct tg *tg)
+{
+	ktime_t now = ktime_get();
+
+	if (ktime_before(now, tg->last_ts))
+		now = tg->last_ts;
+	tg->last_ts = now;
+	tg_emit(tg, tg->input, &tg->last_in, tg->map_mask,
+		READ_ONCE(tg->layout_xbox), now);
 }
 
 static void tg_handle_frame(struct tg *tg, u8 seq, u8 type, const u8 *p,
@@ -935,6 +972,8 @@ static void tg_power_off_locked(struct tg *tg)
 	tg->rx_len = 0;
 	tg->evt_seq_valid = false;
 	tg->health_valid = false;
+	tg->offset_live = false;
+	memset(tg->offset, 0, sizeof(tg->offset));
 	spin_unlock_irqrestore(&tg->rx_lock, flags);
 	tg_release_all(tg);
 	tg_set_state(tg, TG_OFF);
@@ -1336,6 +1375,7 @@ static int tg_stream_locked(struct tg *tg, bool on)
 
 static int tg_start_locked(struct tg *tg)
 {
+	unsigned long flags;
 	unsigned int cycles;
 	int det, ret;
 
@@ -1405,6 +1445,9 @@ static int tg_start_locked(struct tg *tg)
 
 	tg->last_rx = jiffies;
 	tg->retries = 0;
+	spin_lock_irqsave(&tg->rx_lock, flags);
+	tg->offset_live = true;
+	spin_unlock_irqrestore(&tg->rx_lock, flags);
 	tg_set_state(tg, TG_RUNNING);
 	queue_delayed_work(tg->wq, &tg->live_work, msecs_to_jiffies(TG_LIVENESS_MS));
 	return 0;
@@ -2042,11 +2085,28 @@ static ssize_t map_mask_store(struct device *dev, struct device_attribute *attr,
 		WRITE_ONCE(tg->map_mask, mask);
 		/* As in tg_release_all: later reports aren't stamped before now. */
 		tg->ts_valid = false;
+		if (ktime_after(now, tg->last_ts))
+			tg->last_ts = now;
 	}
 	spin_unlock_irqrestore(&tg->rx_lock, flags);
 	return count;
 }
 static DEVICE_ATTR_RW(map_mask);
+
+/* The stick offsets of /dev/thor-gamepad-offset: left X, left Y, right X, right Y. */
+static ssize_t stick_offset_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct tg *tg = dev_get_drvdata(dev);
+	unsigned long flags;
+	s16 o[4];
+
+	spin_lock_irqsave(&tg->rx_lock, flags);
+	memcpy(o, tg->offset, sizeof(o));
+	spin_unlock_irqrestore(&tg->rx_lock, flags);
+	return sysfs_emit(buf, "%d %d %d %d\n", o[0], o[1], o[2], o[3]);
+}
+static DEVICE_ATTR_RO(stick_offset);
 
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 			  char *buf)
@@ -2110,6 +2170,7 @@ static struct attribute *tg_attrs[] = {
 	&dev_attr_layout.attr,
 	&dev_attr_disable_mask.attr,
 	&dev_attr_map_mask.attr,
+	&dev_attr_stick_offset.attr,
 	&dev_attr_stats.attr,
 	NULL,
 };
@@ -2220,6 +2281,145 @@ static void tg_init_param_attrs(void)
 		tg_config_attrs[i] = &a->attr.attr;
 	}
 	tg_config_attrs[TG_NUM_TUNABLES] = &dev_attr_rumble_strength.attr;
+}
+
+/* ---- Stick offset (/dev/thor-gamepad-offset) -----------------------------------
+ *
+ * Gyro aiming: the handheld HAL turns the gyroscope into stick deflection and
+ * writes it here, up to a few hundred times a second while it is active. The
+ * offsets are added to the gamepad's sticks (clamped to their range) and the
+ * last report is sent again at once, so a stick held still turns too. A stick
+ * hidden by map_mask reads centred, offset or not; the mapper device never
+ * gets offsets.
+ *
+ * Each write(2) is the whole state, exactly 8 bytes: four little-endian s16,
+ * left X, left Y, right X, right Y, in the sticks' units (-32767..32767). A
+ * write while the MCU is not running fails with EAGAIN and is dropped.
+ *
+ * One writer at a time (a second open fails with EBUSY). The offsets go back
+ * to 0 when the writer closes the device or dies, and when the MCU powers off.
+ */
+#define TG_OFFSET_DEV		"thor-gamepad-offset"
+
+static DEFINE_MUTEX(tg_offset_lock);	/* protects the two below */
+static struct tg *tg_offset_tg;		/* NULL while there is no gamepad */
+static struct file *tg_offset_writer;
+
+static int tg_offset_set(struct tg *tg, const s16 *off)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&tg->rx_lock, flags);
+	if (!tg->offset_live) {
+		ret = -EAGAIN;
+	} else if (memcmp(tg->offset, off, sizeof(tg->offset))) {
+		memcpy(tg->offset, off, sizeof(tg->offset));
+		tg_resend_locked(tg);
+	}
+	spin_unlock_irqrestore(&tg->rx_lock, flags);
+	return ret;
+}
+
+static void tg_offset_clear(struct tg *tg)
+{
+	static const s16 zero[4];
+	unsigned long flags;
+
+	spin_lock_irqsave(&tg->rx_lock, flags);
+	if (memcmp(tg->offset, zero, sizeof(zero))) {
+		memset(tg->offset, 0, sizeof(tg->offset));
+		tg_resend_locked(tg);
+	}
+	spin_unlock_irqrestore(&tg->rx_lock, flags);
+}
+
+static int tg_offset_open(struct inode *inode, struct file *file)
+{
+	int ret = 0;
+
+	if (!(file->f_mode & FMODE_WRITE) || (file->f_mode & FMODE_READ))
+		return -EINVAL;
+	ret = nonseekable_open(inode, file);
+	if (ret)
+		return ret;
+	mutex_lock(&tg_offset_lock);
+	if (!tg_offset_tg)
+		ret = -ENODEV;
+	else if (tg_offset_writer)
+		ret = -EBUSY;
+	else
+		tg_offset_writer = file;
+	mutex_unlock(&tg_offset_lock);
+	return ret;
+}
+
+static int tg_offset_release(struct inode *inode, struct file *file)
+{
+	mutex_lock(&tg_offset_lock);
+	if (tg_offset_writer == file) {
+		tg_offset_writer = NULL;
+		if (tg_offset_tg)
+			tg_offset_clear(tg_offset_tg);
+	}
+	mutex_unlock(&tg_offset_lock);
+	return 0;
+}
+
+static ssize_t tg_offset_write(struct file *file, const char __user *buf,
+			       size_t count, loff_t *ppos)
+{
+	__le16 raw[4];
+	s16 off[4];
+	unsigned int i;
+	int ret;
+
+	if (count != sizeof(raw))
+		return -EINVAL;
+	if (copy_from_user(raw, buf, sizeof(raw)))
+		return -EFAULT;
+	for (i = 0; i < ARRAY_SIZE(off); i++)
+		off[i] = (s16)le16_to_cpu(raw[i]);
+
+	mutex_lock(&tg_offset_lock);
+	ret = tg_offset_tg ? tg_offset_set(tg_offset_tg, off) : -ENODEV;
+	mutex_unlock(&tg_offset_lock);
+	return ret ? ret : count;
+}
+
+static const struct file_operations tg_offset_fops = {
+	.owner = THIS_MODULE,
+	.open = tg_offset_open,
+	.release = tg_offset_release,
+	.write = tg_offset_write,
+	.llseek = no_llseek,
+};
+
+static struct miscdevice tg_offset_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = TG_OFFSET_DEV,
+	.fops = &tg_offset_fops,
+};
+
+static void tg_offset_unregister(void *data)
+{
+	mutex_lock(&tg_offset_lock);
+	tg_offset_tg = NULL;
+	mutex_unlock(&tg_offset_lock);
+	misc_deregister(&tg_offset_misc);
+}
+
+static int tg_offset_register(struct tg *tg)
+{
+	int ret;
+
+	ret = misc_register(&tg_offset_misc);
+	if (ret)
+		return ret;
+	mutex_lock(&tg_offset_lock);
+	tg_offset_tg = tg;
+	mutex_unlock(&tg_offset_lock);
+	return devm_add_action_or_reset(tg->dev, tg_offset_unregister, NULL);
 }
 
 /* ---- Rumble ------------------------------------------------------------------
@@ -2596,6 +2796,10 @@ static int tg_probe(struct serdev_device *serdev)
 	if (IS_ERR(tg->cdev))
 		return PTR_ERR(tg->cdev);
 	ret = devm_add_action_or_reset(dev, tg_destroy_cdev, tg->cdev);
+	if (ret)
+		return ret;
+
+	ret = tg_offset_register(tg);
 	if (ret)
 		return ret;
 
