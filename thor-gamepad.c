@@ -286,6 +286,25 @@ static const struct tg_param tg_tunables[] = {
 #define TG_STICK_MAX_DZ		16384
 #define TG_TRIGGER_MIN_SPAN	256
 
+/*
+ * What the gamepad says it is and which codes its face buttons send. "xbox"
+ * sends them by position (the bottom button is A) and "nintendo" by the
+ * printed letters, both as an Xbox 360 pad. "switch" is by position too, as
+ * Android has every controller, but says it is a Switch controller, so that
+ * games which know those show and use the printed letters.
+ */
+enum tg_layout {
+	TG_LAYOUT_XBOX,
+	TG_LAYOUT_NINTENDO,
+	TG_LAYOUT_SWITCH,
+};
+
+static const char * const tg_layout_names[] = {
+	[TG_LAYOUT_XBOX] = "xbox",
+	[TG_LAYOUT_NINTENDO] = "nintendo",
+	[TG_LAYOUT_SWITCH] = "switch",
+};
+
 struct tg_stats {
 	u64 rx_bytes;
 	u32 rx_frames;
@@ -303,7 +322,12 @@ struct tg {
 	struct serdev_device *serdev;
 	struct device *dev;
 	struct device *cdev;		/* class device carrying the sysfs ABI */
+	/*
+	 * The gamepad. Replaced under pad_lock when the layout changes what it
+	 * is, and NULL meanwhile; the pointer itself is under rx_lock.
+	 */
 	struct input_dev *input;
+	struct mutex pad_lock;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *boot_gpio;
 	struct regulator *vdd;
@@ -348,7 +372,7 @@ struct tg {
 	u32 disable_mask;
 
 	/* Read in the receive path. */
-	bool layout_xbox;
+	enum tg_layout layout;		/* changed under rx_lock */
 	enum tg_trigger_mode trigger_mode;
 
 	/* Touch mapper input device (see tg_input_init); never NULL after probe. */
@@ -418,6 +442,8 @@ struct tg {
 };
 
 static struct class *tg_class;
+
+static int tg_pad_replace(struct tg *tg, enum tg_layout layout);
 
 /* ---- framing -------------------------------------------------------------- */
 
@@ -501,30 +527,43 @@ static int tg_axis(__le16 value, s16 offset)
 
 /*
  * Reports one input state to the device. The inputs in hide (TG_IN_* bits)
- * read released, centred or 0. The mapper device uses the xbox codes whatever
- * the layout, so that its reader can tell the buttons apart without it. The
+ * read released, centred or 0. The mapper device uses the xbox layout whatever
+ * the gamepad's, so that its reader can tell the buttons apart without it. The
  * stick offsets apply to the gamepad only, and not to a hidden stick.
  */
 static void tg_emit(struct tg *tg, struct input_dev *input,
-		    const struct tgp_input *in, u32 hide, bool xbox, ktime_t ts)
+		    const struct tgp_input *in, u32 hide,
+		    enum tg_layout layout, ktime_t ts)
 {
 	static const s16 no_offset[4];
 	u32 b = le32_to_cpu(in->buttons) & ~hide;
-	enum tg_trigger_mode mode = READ_ONCE(tg->trigger_mode);
+	/* A Switch Pro Controller's triggers are buttons in every mode. */
+	enum tg_trigger_mode mode = layout == TG_LAYOUT_SWITCH ?
+		TG_TRIGGER_DIGITAL : READ_ONCE(tg->trigger_mode);
 	int lt = le16_to_cpu(in->lt), rt = le16_to_cpu(in->rt);
 	bool lstick = !(hide & BIT(TG_IN_LSTICK));
 	bool rstick = !(hide & BIT(TG_IN_RSTICK));
 	const s16 *off = input == tg->input ? tg->offset : no_offset;
+	bool letters = layout == TG_LAYOUT_NINTENDO;
+	/*
+	 * hid-nintendo sends the X on top as BTN_NORTH and the Y on the left as
+	 * BTN_WEST, and Android's key layout for the Pro Controller expects that.
+	 */
+	bool north = layout != TG_LAYOUT_XBOX;
+
+	/* The gamepad is being replaced (tg_pad_replace). */
+	if (!input)
+		return;
 
 #define BTN_ON(bit) (!!(b & BIT(bit)))
 	input_set_timestamp(input, ts);
 
 	input_report_abs(input, ABS_HAT0X, BTN_ON(TG_IN_RIGHT) - BTN_ON(TG_IN_LEFT));
 	input_report_abs(input, ABS_HAT0Y, BTN_ON(TG_IN_DOWN) - BTN_ON(TG_IN_UP));
-	input_report_key(input, xbox ? BTN_WEST : BTN_NORTH, BTN_ON(TG_IN_X));
-	input_report_key(input, xbox ? BTN_NORTH : BTN_WEST, BTN_ON(TG_IN_Y));
-	input_report_key(input, xbox ? BTN_EAST : BTN_SOUTH, BTN_ON(TG_IN_A));
-	input_report_key(input, xbox ? BTN_SOUTH : BTN_EAST, BTN_ON(TG_IN_B));
+	input_report_key(input, north ? BTN_NORTH : BTN_WEST, BTN_ON(TG_IN_X));
+	input_report_key(input, north ? BTN_WEST : BTN_NORTH, BTN_ON(TG_IN_Y));
+	input_report_key(input, letters ? BTN_SOUTH : BTN_EAST, BTN_ON(TG_IN_A));
+	input_report_key(input, letters ? BTN_EAST : BTN_SOUTH, BTN_ON(TG_IN_B));
 	input_report_key(input, BTN_TL, BTN_ON(TG_IN_L1));
 	input_report_key(input, BTN_TR, BTN_ON(TG_IN_R1));
 	input_report_key(input, BTN_SELECT, BTN_ON(TG_IN_SELECT));
@@ -574,9 +613,9 @@ static void tg_report_input(struct tg *tg, const struct tgp_input *in,
 		ts = tg->last_ts;
 	tg->last_ts = ts;
 	memcpy(&tg->last_in, in, sizeof(tg->last_in));
-	tg_emit(tg, tg->input, in, tg->map_mask, READ_ONCE(tg->layout_xbox), ts);
+	tg_emit(tg, tg->input, in, tg->map_mask, tg->layout, ts);
 	if (tg->map_mask)
-		tg_emit(tg, tg->mapper, in, 0, true, ts);
+		tg_emit(tg, tg->mapper, in, 0, TG_LAYOUT_XBOX, ts);
 }
 
 /* Everything released / centred, e.g. when the MCU goes away. */
@@ -600,8 +639,7 @@ static void tg_resend_locked(struct tg *tg)
 	if (ktime_before(now, tg->last_ts))
 		now = tg->last_ts;
 	tg->last_ts = now;
-	tg_emit(tg, tg->input, &tg->last_in, tg->map_mask,
-		READ_ONCE(tg->layout_xbox), now);
+	tg_emit(tg, tg->input, &tg->last_in, tg->map_mask, tg->layout, now);
 }
 
 static void tg_handle_frame(struct tg *tg, u8 seq, u8 type, const u8 *p,
@@ -1986,23 +2024,36 @@ static ssize_t layout_show(struct device *dev, struct device_attribute *attr,
 {
 	struct tg *tg = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%s\n", READ_ONCE(tg->layout_xbox) ? "xbox" : "nintendo");
+	return sysfs_emit(buf, "%s\n", tg_layout_names[READ_ONCE(tg->layout)]);
 }
 
 static ssize_t layout_store(struct device *dev, struct device_attribute *attr,
 			    const char *buf, size_t count)
 {
 	struct tg *tg = dev_get_drvdata(dev);
+	enum tg_layout old;
+	unsigned long flags;
+	int layout, ret = 0;
 
-	if (sysfs_streq(buf, "xbox"))
-		WRITE_ONCE(tg->layout_xbox, true);
-	else if (sysfs_streq(buf, "nintendo"))
-		WRITE_ONCE(tg->layout_xbox, false);
-	else
+	layout = sysfs_match_string(tg_layout_names, buf);
+	if (layout < 0)
 		return -EINVAL;
+
+	mutex_lock(&tg->pad_lock);
+	old = tg->layout;
 	/* Release everything so no key stays down under its old code. */
 	tg_release_all(tg);
-	return count;
+	if (tg->input && (old == TG_LAYOUT_SWITCH) == (layout == TG_LAYOUT_SWITCH)) {
+		spin_lock_irqsave(&tg->rx_lock, flags);
+		WRITE_ONCE(tg->layout, layout);
+		spin_unlock_irqrestore(&tg->rx_lock, flags);
+	} else {
+		ret = tg_pad_replace(tg, layout);
+		if (ret && !tg->input && tg_pad_replace(tg, old))
+			dev_err(tg->dev, "no gamepad until the layout is set again\n");
+	}
+	mutex_unlock(&tg->pad_lock);
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_RW(layout);
 
@@ -2079,9 +2130,9 @@ static ssize_t map_mask_store(struct device *dev, struct device_attribute *attr,
 	spin_lock_irqsave(&tg->rx_lock, flags);
 	if (mask != tg->map_mask) {
 		now = ktime_get();
-		tg_emit(tg, tg->input, &tg->last_in, mask,
-			READ_ONCE(tg->layout_xbox), now);
-		tg_emit(tg, tg->mapper, mask ? &tg->last_in : &zero, 0, true, now);
+		tg_emit(tg, tg->input, &tg->last_in, mask, tg->layout, now);
+		tg_emit(tg, tg->mapper, mask ? &tg->last_in : &zero, 0,
+			TG_LAYOUT_XBOX, now);
 		WRITE_ONCE(tg->map_mask, mask);
 		/* As in tg_release_all: later reports aren't stamped before now. */
 		tg->ts_valid = false;
@@ -2642,8 +2693,14 @@ static const unsigned int tg_keys[] = {
 	KEY_HOME, KEY_BACK,
 };
 
-/* The events of the gamepad and of the mapper device. */
-static void tg_input_caps(struct input_dev *input)
+/*
+ * The events of the gamepad and of the mapper device. With the switch layout
+ * they are those of a Switch Pro Controller: triggers that are only buttons,
+ * and BTN_MODE. SDL looks at both to find the mapping of that controller, and
+ * SDL 3.4 has no other for its ID. Home stays KEY_HOME, so BTN_MODE is never
+ * pressed.
+ */
+static void tg_input_caps(struct input_dev *input, enum tg_layout layout)
 {
 	unsigned int i;
 
@@ -2656,6 +2713,10 @@ static void tg_input_caps(struct input_dev *input)
 	input_set_abs_params(input, ABS_Y, -32767, 32767, 0, 0);
 	input_set_abs_params(input, ABS_RX, -32767, 32767, 0, 0);
 	input_set_abs_params(input, ABS_RY, -32767, 32767, 0, 0);
+	if (layout == TG_LAYOUT_SWITCH) {
+		input_set_capability(input, EV_KEY, BTN_MODE);
+		return;
+	}
 	input_set_abs_params(input, ABS_Z, 0, 32767, 0, 0);
 	input_set_abs_params(input, ABS_RZ, 0, 32767, 0, 0);
 }
@@ -2675,41 +2736,113 @@ static int tg_mapper_init(struct tg *tg)
 	input->name = "thor-gamepad-mapper";
 	input->phys = "thor-gamepad/input1";
 	input->id.bustype = BUS_VIRTUAL;
-	tg_input_caps(input);
+	tg_input_caps(input, TG_LAYOUT_XBOX);
 	tg->mapper = input;
 	return input_register_device(input);
 }
 
-static int tg_input_init(struct tg *tg)
+/*
+ * A gamepad for the layout, not registered. Not devm: a managed input device
+ * stays allocated until the driver unbinds, even once unregistered.
+ */
+static struct input_dev *tg_pad_create(struct tg *tg, enum tg_layout layout)
 {
 	struct input_dev *input;
 	int ret;
 
-	input = devm_input_allocate_device(tg->dev);
+	input = input_allocate_device();
 	if (!input)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	/*
-	 * The stock driver's identity: Android applies hardware/ayn's
-	 * Vendor_045e_Product_028e_Version_1234 key layout and idc to it, and
-	 * the uniq keeps its input descriptor, which userspace uses to tie the
-	 * controller to a screen. Without it the descriptor would also clash
-	 * with any USB Xbox 360 pad.
+	 * The stock driver's identity, or a Switch Pro Controller's (see
+	 * tg_input_caps). hid-nintendo only takes HID devices. Android applies
+	 * hardware/ayn's key layout and idc of that vendor, product and
+	 * version, and the uniq keeps the input descriptor (one per vendor and
+	 * product), which userspace uses to tie the controller to a screen.
+	 * Without it the descriptor would also clash with any USB Xbox 360 pad.
 	 */
-	input->name = "Xbox Wireless Controller";
+	if (layout == TG_LAYOUT_SWITCH) {
+		input->name = "Nintendo Switch Pro Controller";
+		input->id.vendor = 0x057e;
+		input->id.product = 0x2009;
+	} else {
+		input->name = "Xbox Wireless Controller";
+		input->id.vendor = 0x045e;
+		input->id.product = 0x028e;
+	}
 	input->phys = "thor-gamepad/input0";
 	input->uniq = "moorechip";
 	input->id.bustype = BUS_VIRTUAL;
-	input->id.vendor = 0x045e;
-	input->id.product = 0x028e;
 	input->id.version = 0x1234;
+	input->dev.parent = tg->dev;
 
-	tg_input_caps(input);
+	tg_input_caps(input, layout);
 	input_set_capability(input, EV_FF, FF_RUMBLE);
 	ret = input_ff_create_memless(input, NULL, tg_rumble_play);
+	if (ret) {
+		input_free_device(input);
+		return ERR_PTR(ret);
+	}
+	return input;
+}
+
+/*
+ * Under pad_lock (or in probe): unplugs the gamepad, if there is one, and plugs
+ * in the one of the layout. Userspace reads the identity only when a device
+ * appears. The old one goes first, so that Android gives the new one its
+ * controller number. On an error there may be no gamepad (tg->input is NULL).
+ */
+static int tg_pad_replace(struct tg *tg, enum tg_layout layout)
+{
+	struct input_dev *pad, *old;
+	unsigned long flags;
+	int ret;
+
+	pad = tg_pad_create(tg, layout);
+	if (IS_ERR(pad))
+		return PTR_ERR(pad);
+
+	spin_lock_irqsave(&tg->rx_lock, flags);
+	old = tg->input;
+	tg->input = NULL;
+	spin_unlock_irqrestore(&tg->rx_lock, flags);
+	if (old) {
+		input_unregister_device(old);
+		/* A rumble must not outlast the gamepad it was sent to. */
+		WRITE_ONCE(tg_rumble.want, 0);
+		tg_rumble_refresh();
+	}
+
+	ret = input_register_device(pad);
+	if (ret) {
+		input_free_device(pad);
+		return ret;
+	}
+	spin_lock_irqsave(&tg->rx_lock, flags);
+	WRITE_ONCE(tg->layout, layout);
+	tg->input = pad;
+	/* What came in between. */
+	tg_resend_locked(tg);
+	spin_unlock_irqrestore(&tg->rx_lock, flags);
+	return 0;
+}
+
+static void tg_pad_destroy(void *data)
+{
+	struct tg *tg = data;
+
+	if (tg->input)
+		input_unregister_device(tg->input);
+}
+
+static int tg_input_init(struct tg *tg)
+{
+	int ret;
+
+	ret = tg_pad_replace(tg, tg->layout);
 	if (ret)
 		return ret;
-	tg->input = input;
-	ret = input_register_device(input);
+	ret = devm_add_action_or_reset(tg->dev, tg_pad_destroy, tg);
 	if (ret)
 		return ret;
 	return tg_mapper_init(tg);
@@ -2739,6 +2872,7 @@ static int tg_probe(struct serdev_device *serdev)
 	tg->serdev = serdev;
 	tg->dev = dev;
 	mutex_init(&tg->lock);
+	mutex_init(&tg->pad_lock);
 	spin_lock_init(&tg->rx_lock);
 	spin_lock_init(&tg->power_lock);
 	init_completion(&tg->pend.done);
@@ -2753,9 +2887,12 @@ static int tg_probe(struct serdev_device *serdev)
 		tg->tunables[i] = tg_tunables[i].def;
 	tg_set_cal_defaults(tg);
 	tg->trigger_mode = TG_TRIGGER_BOTH;
-	tg->layout_xbox = !(!of_property_read_string(dev->of_node, "ayn,layout",
-						     &layout) &&
-			    !strcmp(layout, "nintendo"));
+	tg->layout = TG_LAYOUT_XBOX;
+	if (!of_property_read_string(dev->of_node, "ayn,layout", &layout)) {
+		ret = match_string(tg_layout_names, ARRAY_SIZE(tg_layout_names), layout);
+		if (ret >= 0)
+			tg->layout = ret;
+	}
 
 	tg->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(tg->reset_gpio))
